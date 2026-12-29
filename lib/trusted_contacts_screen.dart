@@ -1,34 +1,10 @@
 
-import 'dart:convert';
-
 import 'package:flutter/material.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 
-class TrustedContact {
-  final String id;
-  final String name;
-  final String phone;
+import 'services/trusted_contacts_store.dart';
 
-  const TrustedContact({
-    required this.id,
-    required this.name,
-    required this.phone,
-  });
-
-  Map<String, dynamic> toJson() => {
-        'id': id,
-        'name': name,
-        'phone': phone,
-      };
-
-  factory TrustedContact.fromJson(Map<String, dynamic> json) {
-    return TrustedContact(
-      id: json['id'].toString(),
-      name: json['name'].toString(),
-      phone: json['phone'].toString(),
-    );
-  }
-}
+export 'services/trusted_contacts_store.dart'
+    show TrustedContact, normalizePhoneNumber;
 
 class TrustedContactsScreen extends StatefulWidget {
   const TrustedContactsScreen({super.key});
@@ -40,7 +16,7 @@ class TrustedContactsScreen extends StatefulWidget {
 
 class _TrustedContactsScreenState
     extends State<TrustedContactsScreen> {
-  static const String _storageKey = 'whisper_shield_trusted_contacts';
+  static const TrustedContactsStore _store = TrustedContactsStore();
 
   List<TrustedContact> _contacts = [];
   bool _loading = true;
@@ -53,14 +29,7 @@ class _TrustedContactsScreenState
 
   Future<void> _loadContacts() async {
     try {
-      final prefs = await SharedPreferences.getInstance();
-      final saved = prefs.getStringList(_storageKey) ?? [];
-
-      final contacts = saved.map((item) {
-        return TrustedContact.fromJson(
-          jsonDecode(item) as Map<String, dynamic>,
-        );
-      }).toList();
+      final contacts = await _store.loadContacts();
 
       if (!mounted) return;
       setState(() {
@@ -75,12 +44,7 @@ class _TrustedContactsScreenState
   }
 
   Future<void> _saveContacts() async {
-    final prefs = await SharedPreferences.getInstance();
-
-    await prefs.setStringList(
-      _storageKey,
-      _contacts.map((contact) => jsonEncode(contact.toJson())).toList(),
-    );
+    await _store.saveContacts(_contacts);
   }
 
   void _showMessage(String message) {
@@ -130,9 +94,9 @@ class _TrustedContactsScreenState
                 ),
                 keyboardType: TextInputType.phone,
                 validator: (value) {
-                  final phone = value?.trim() ?? '';
-                  if (phone.length < 7 || phone.length > 20) {
-                    return 'Enter a valid phone number';
+                  final normalized = normalizePhoneNumber(value ?? '');
+                  if (normalized.length < 10 || normalized.length > 15) {
+                    return 'Enter a valid phone number (e.g. 9876543210)';
                   }
                   return null;
                 },
@@ -149,13 +113,14 @@ class _TrustedContactsScreenState
             onPressed: () {
               if (!formKey.currentState!.validate()) return;
 
+              final normalized = normalizePhoneNumber(phoneController.text);
               Navigator.pop(
                 dialogContext,
                 TrustedContact(
                   id: existing?.id ??
                       DateTime.now().microsecondsSinceEpoch.toString(),
                   name: nameController.text.trim(),
-                  phone: phoneController.text.trim(),
+                  phone: normalized,
                 ),
               );
             },
