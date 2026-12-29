@@ -34,7 +34,7 @@ Future<void> main() async {
 // ============================================================
 
 class AppConfig {
-  static const String backendUrl = 'http://10.60.104.244:3000';
+  static const String backendUrl = 'https://whisper-shield.onrender.com';
 
   // For Chrome/web development, use localhost if your backend
   // is running on the same computer.
