@@ -23,6 +23,12 @@ fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
 app.use(express.json({ limit: '100kb' }));
 
+// Serve uploaded recordings so they can be played/downloaded directly in a
+// browser, e.g. https://<host>/uploads/<filename>.
+// NOTE: on Render's free tier this is EPHEMERAL disk — files are wiped on
+// restart/redeploy. Firebase Storage (next step) is required for durability.
+app.use('/uploads', express.static(UPLOAD_DIR));
+
 // ------------------------------------------------------------
 // IN-MEMORY INCIDENT STORE (NO DATABASE IN THIS STEP)
 // ------------------------------------------------------------
@@ -614,10 +620,23 @@ app.post('/api/upload-audio', (req, res, next) => {
         ? req.body.incidentId.trim()
         : null;
 
+    const audioUrl = `/uploads/${req.file.filename}`;
+
+    // Attach the recording to the matching incident so it can be looked up
+    // later via GET /api/incidents/:incidentId/audio.
+    if (incidentId && incidents.has(incidentId)) {
+      const incident = incidents.get(incidentId);
+      incident.audioFilename = req.file.filename;
+      incident.audioUrl = audioUrl;
+      incident.audioSize = req.file.size;
+      incident.audioUploadedAt = new Date().toISOString();
+    }
+
     console.log('AUDIO SAVED SUCCESSFULLY', {
       alertId,
       incidentId,
       filename: req.file.filename,
+      audioUrl,
       size: req.file.size,
       path: req.file.path,
     });
@@ -629,8 +648,32 @@ app.post('/api/upload-audio', (req, res, next) => {
       alertId,
       incidentId,
       filename: req.file.filename,
+      audioUrl,
       size: req.file.size,
     });
+  });
+});
+
+// ------------------------------------------------------------
+// GET INCIDENT AUDIO (filename + playable URL)
+// ------------------------------------------------------------
+
+app.get('/api/incidents/:incidentId/audio', (req, res) => {
+  const incidentId = req.params.incidentId;
+  const incident = incidents.get(incidentId);
+
+  if (!incident || !incident.audioFilename) {
+    return res.status(404).json({
+      status: 'ERROR',
+      message: 'No audio found for this incident.',
+      incidentId,
+    });
+  }
+
+  return res.status(200).json({
+    incidentId,
+    audioUrl: incident.audioUrl || `/uploads/${incident.audioFilename}`,
+    filename: incident.audioFilename,
   });
 });
 
