@@ -323,13 +323,37 @@ app.get('/track/:incidentId', (req, res) => {
     <a id="mapsLink" class="btn disabled" href="#" target="_blank" rel="noopener noreferrer">Open in Google Maps</a>
     <div class="footer" id="note">Auto-refreshes every 10 seconds.</div>
   </div>
+  <script src="/socket.io/socket.io.js"></script>
   <script>
-    const apiUrl = '/api/incident/' + ${encodedId};
+    const encodedIncidentId = ${encodedId};
+    const incidentId = decodeURIComponent(encodedIncidentId);
+    const apiUrl = '/api/incident/' + encodedIncidentId;
 
     function setBadge(text, cls) {
       const el = document.getElementById('status');
       el.textContent = text;
       el.className = 'badge ' + cls;
+    }
+
+    function applyLocation(loc, lastUpdatedAt, historyLength) {
+      if (lastUpdatedAt) {
+        document.getElementById('updated').textContent = new Date(lastUpdatedAt).toLocaleString();
+      }
+      const link = document.getElementById('mapsLink');
+      if (loc && typeof loc.lat === 'number' && typeof loc.lng === 'number') {
+        document.getElementById('lat').textContent = loc.lat.toFixed(6);
+        document.getElementById('lng').textContent = loc.lng.toFixed(6);
+        link.href = 'https://www.google.com/maps/search/?api=1&query=' + loc.lat + ',' + loc.lng;
+        link.classList.remove('disabled');
+      } else {
+        document.getElementById('lat').textContent = 'Unavailable';
+        document.getElementById('lng').textContent = 'Unavailable';
+        link.href = '#';
+        link.classList.add('disabled');
+      }
+      if (typeof historyLength === 'number') {
+        document.getElementById('count').textContent = historyLength;
+      }
     }
 
     async function refresh() {
@@ -348,25 +372,11 @@ app.get('/track/:incidentId', (req, res) => {
         const data = await res.json();
         const status = data.status === 'ended' ? 'ended' : 'active';
         setBadge(status, status);
-        document.getElementById('updated').textContent = data.lastUpdatedAt
-          ? new Date(data.lastUpdatedAt).toLocaleString()
-          : '-';
-        const loc = data.lastLocation || data.location;
-        const link = document.getElementById('mapsLink');
-        if (loc && typeof loc.lat === 'number' && typeof loc.lng === 'number') {
-          document.getElementById('lat').textContent = loc.lat.toFixed(6);
-          document.getElementById('lng').textContent = loc.lng.toFixed(6);
-          link.href = 'https://www.google.com/maps/search/?api=1&query=' + loc.lat + ',' + loc.lng;
-          link.classList.remove('disabled');
-        } else {
-          document.getElementById('lat').textContent = 'Unavailable';
-          document.getElementById('lng').textContent = 'Unavailable';
-          link.href = '#';
-          link.classList.add('disabled');
-        }
-        document.getElementById('count').textContent = Array.isArray(data.locationHistory)
-          ? data.locationHistory.length
-          : 0;
+        applyLocation(
+          data.lastLocation || data.location,
+          data.lastUpdatedAt,
+          Array.isArray(data.locationHistory) ? data.locationHistory.length : 0
+        );
         note.textContent = 'Last checked: ' + new Date().toLocaleTimeString() + ' (auto-refreshes every 10s)';
       } catch (err) {
         note.textContent = 'Network error. Retrying in 10 seconds...';
@@ -375,6 +385,20 @@ app.get('/track/:incidentId', (req, res) => {
 
     refresh();
     setInterval(refresh, 10000);
+
+    // Phase 2: live location updates over Socket.IO (no page refresh needed).
+    try {
+      const socket = io();
+      socket.on('sos-location-update', (data) => {
+        if (!data || data.incidentId !== incidentId || !data.location) return;
+        setBadge('active', 'active');
+        applyLocation(data.location, data.timestamp);
+        document.getElementById('note').textContent =
+          'Live update received ' + new Date().toLocaleTimeString();
+      });
+    } catch (err) {
+      // Socket.IO unavailable — the 10s polling above still keeps it fresh.
+    }
   </script>
 </body>
 </html>`;
@@ -441,6 +465,94 @@ app.post('/api/location-update', (req, res) => {
     status: 'OK',
     message: 'Live location update received.',
     incidentId: update.incidentId,
+  });
+});
+
+// ------------------------------------------------------------
+// PHASE 2: LIVE LOCATION (REST)
+//   POST /api/location/update          -> store + broadcast a GPS tick
+//   GET  /api/incidents/:id/location   -> latest location for an incident
+// ------------------------------------------------------------
+
+app.post('/api/location/update', (req, res) => {
+  const body = req.body;
+
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return res.status(400).json({
+      status: 'ERROR',
+      message: 'Invalid location update payload.',
+    });
+  }
+
+  const incidentId =
+    typeof body.incidentId === 'string' && body.incidentId.trim().length > 0
+      ? body.incidentId.trim()
+      : null;
+
+  // Accept a flat { lat, lng } body, or a nested { location: { lat, lng } }.
+  const source =
+    body.location && typeof body.location === 'object' ? body.location : body;
+
+  const lat = Number(source.lat);
+  const lng = Number(source.lng);
+
+  if (!incidentId || !Number.isFinite(lat) || !Number.isFinite(lng)) {
+    return res.status(400).json({
+      status: 'ERROR',
+      message: 'incidentId and numeric lat/lng are required.',
+    });
+  }
+
+  const accuracy =
+    typeof source.accuracy === 'number' && Number.isFinite(source.accuracy)
+      ? source.accuracy
+      : null;
+
+  const timestamp =
+    typeof body.timestamp === 'string' && body.timestamp.trim().length > 0
+      ? body.timestamp
+      : new Date().toISOString();
+
+  const update = {
+    incidentId,
+    alertId: body.alertId ?? null,
+    location: { lat, lng, accuracy },
+    timestamp,
+  };
+
+  console.log('LIVE LOCATION UPDATE (REST) RECEIVED', update);
+
+  // Store latest location and append to the incident record.
+  recordLocationUpdate(update);
+
+  // Broadcast to /track/:incidentId viewers over the existing Socket.IO server.
+  io.emit('sos-location-update', update);
+
+  return res.status(200).json({
+    status: 'OK',
+    message: 'Live location update stored.',
+    incidentId,
+    location: update.location,
+    timestamp,
+  });
+});
+
+app.get('/api/incidents/:incidentId/location', (req, res) => {
+  const incidentId = req.params.incidentId;
+  const incident = incidents.get(incidentId);
+
+  if (!incident) {
+    return res.status(404).json({
+      status: 'ERROR',
+      message: 'Incident not found.',
+    });
+  }
+
+  return res.status(200).json({
+    incidentId,
+    status: incident.status,
+    location: incident.lastLocation ?? incident.location ?? null,
+    lastUpdatedAt: incident.lastUpdatedAt ?? incident.timestamp ?? null,
   });
 });
 

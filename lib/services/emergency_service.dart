@@ -407,19 +407,15 @@ class EmergencyService extends ChangeNotifier {
     final payload = {
       'incidentId': updatedIncident.incidentId,
       'alertId': updatedIncident.backendAlertId,
-      'location': location.toApiJson(),
+      'lat': location.latitude,
+      'lng': location.longitude,
+      'accuracy': location.accuracy,
       'timestamp': location.timestamp.toUtc().toIso8601String(),
     };
 
-    if (_socketConnected && _socket != null) {
-      _socket!.emit('sos-location-update', payload);
-      _liveLocationStatus =
-          'Live update #$updatedCount sent via Socket.IO';
-      notifyListeners();
-      return;
-    }
-
-    // Fallback to HTTP POST when Socket.IO is disconnected.
+    // POST every tick to /api/location/update. The backend stores it and
+    // broadcasts over Socket.IO to the /track/:incidentId viewers.
+    // No-network is handled gracefully: the tick is skipped and SOS continues.
     try {
       final response = await http
           .post(
@@ -430,7 +426,7 @@ class EmergencyService extends ChangeNotifier {
           .timeout(const Duration(seconds: 8));
 
       if (response.statusCode >= 200 && response.statusCode < 300) {
-        _liveLocationStatus = 'Live update #$updatedCount sent via HTTP';
+        _liveLocationStatus = 'Live update #$updatedCount sent';
       } else {
         _liveLocationStatus =
             'Saved locally (backend HTTP ${response.statusCode})';
@@ -558,14 +554,17 @@ class EmergencyService extends ChangeNotifier {
   String _buildSosMessage({IncidentLocation? location}) {
     final incidentId = _currentIncident?.incidentId ?? 'N/A';
     final loc = location ?? currentLocation;
+    final trackingUrl = '${AppConfig.backendUrl}/track/$incidentId';
 
     if (loc != null) {
       return 'SOS ALERT ($incidentId): I may need help. Please contact me '
-          'immediately. My current location: ${loc.googleMapsUrl}';
+          'immediately. My current location: ${loc.googleMapsUrl}\n'
+          'Live tracking: $trackingUrl';
     }
 
     return 'SOS ALERT ($incidentId): I may need help. Please contact me '
-        'immediately. GPS location is currently unavailable.';
+        'immediately. GPS location is currently unavailable.\n'
+        'Live tracking: $trackingUrl';
   }
 
   /// Opens the device SMS composer FIRST, pre-addressed to ALL valid trusted

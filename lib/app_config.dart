@@ -17,7 +17,7 @@ class AppConfig {
   );
 
   static const String triggerEndpoint = '$backendUrl/api/trigger';
-  static const String locationUpdateEndpoint = '$backendUrl/api/location-update';
+  static const String locationUpdateEndpoint = '$backendUrl/api/location/update';
   static const String uploadEndpoint = '$backendUrl/api/upload-audio';
 
   static const String secretPhrase = 'whisper shield';
