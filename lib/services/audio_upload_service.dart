@@ -13,10 +13,18 @@ class AudioUploadResult {
   final int? statusCode;
   final String message;
 
+  /// Filename assigned by the backend (parsed from the response body).
+  final String? filename;
+
+  /// Absolute URL the uploaded audio can be played/downloaded from.
+  final String? audioUrl;
+
   const AudioUploadResult({
     required this.success,
     required this.message,
     this.statusCode,
+    this.filename,
+    this.audioUrl,
   });
 }
 
@@ -79,14 +87,53 @@ class NodeAudioUploadBackend implements AudioUploadBackend {
 
     final success = response.statusCode >= 200 && response.statusCode < 300;
 
+    String? filename;
+    String? audioUrl;
+
+    if (success) {
+      // Parse the JSON body (not just the status code) so we can persist the
+      // backend-assigned filename and the playable audio URL.
+      try {
+        final decoded = jsonDecode(response.body);
+        if (decoded is Map) {
+          filename = decoded['filename']?.toString();
+          final rawUrl = decoded['audioUrl']?.toString();
+          if (rawUrl != null && rawUrl.isNotEmpty) {
+            audioUrl = rawUrl.startsWith('http')
+                ? rawUrl
+                : '${AppConfig.backendUrl}$rawUrl';
+          }
+        }
+      } catch (error) {
+        debugPrint('Audio upload: could not parse response body: $error');
+      }
+    }
+
     return AudioUploadResult(
       success: success,
       statusCode: response.statusCode,
       message: success
           ? 'Uploaded to $name'
           : 'Upload failed (HTTP ${response.statusCode})',
+      filename: filename,
+      audioUrl: audioUrl,
     );
   }
+}
+
+/// Details of a queued recording that was uploaded successfully.
+class UploadedAudioInfo {
+  final String incidentId;
+  final String filePath;
+  final String? audioUrl;
+  final String? filename;
+
+  const UploadedAudioInfo({
+    required this.incidentId,
+    required this.filePath,
+    this.audioUrl,
+    this.filename,
+  });
 }
 
 /// Metadata for a recorded audio file waiting to be uploaded.
@@ -150,6 +197,13 @@ class QueueProcessResult {
   final int failed;
   final int remaining;
   final List<String> uploadedIncidentIds;
+
+  /// Full details (url/filename) of each recording uploaded this pass.
+  final List<UploadedAudioInfo> uploadedItems;
+
+  /// Incident IDs whose upload attempt failed this pass.
+  final List<String> failedIncidentIds;
+
   final String? lastError;
 
   const QueueProcessResult({
@@ -157,6 +211,8 @@ class QueueProcessResult {
     required this.failed,
     required this.remaining,
     required this.uploadedIncidentIds,
+    this.uploadedItems = const [],
+    this.failedIncidentIds = const [],
     this.lastError,
   });
 }
@@ -242,7 +298,7 @@ class AudioUploadQueue {
   }
 
   /// Attempts to upload all queued recordings.
-  /// Local files are deleted ONLY after a confirmed upload success.
+  /// The local `.m4a` file is ALWAYS kept on disk — uploads never delete it.
   Future<QueueProcessResult> processQueue() async {
     if (_processing) {
       return QueueProcessResult(
@@ -258,6 +314,8 @@ class AudioUploadQueue {
     int failed = 0;
     String? lastError;
     final uploadedIncidentIds = <String>[];
+    final uploadedItems = <UploadedAudioInfo>[];
+    final failedIncidentIds = <String>[];
     final remaining = <PendingAudioUpload>[];
 
     try {
@@ -286,23 +344,23 @@ class AudioUploadQueue {
           if (result.success) {
             succeeded++;
             uploadedIncidentIds.add(item.incidentId);
-            debugPrint(
-              'Audio uploaded for ${item.incidentId} ($fileSize bytes). '
-              'Removing local file.',
+            uploadedItems.add(
+              UploadedAudioInfo(
+                incidentId: item.incidentId,
+                filePath: item.filePath,
+                audioUrl: result.audioUrl,
+                filename: result.filename,
+              ),
             );
-
-            // Delete local file ONLY after confirmed backend upload.
-            try {
-              await file.delete();
-            } catch (deleteError) {
-              debugPrint(
-                'Uploaded audio succeeded, but local cleanup failed: '
-                '$deleteError',
-              );
-            }
+            debugPrint(
+              'AUDIO: uploaded, url=${result.audioUrl} '
+              '(incident ${item.incidentId}, $fileSize bytes). '
+              'Keeping local file on device.',
+            );
           } else {
             failed++;
             lastError = result.message;
+            failedIncidentIds.add(item.incidentId);
             remaining.add(
               item.copyWith(
                 attempts: item.attempts + 1,
@@ -313,6 +371,7 @@ class AudioUploadQueue {
         } catch (error) {
           failed++;
           lastError = error.toString();
+          failedIncidentIds.add(item.incidentId);
           debugPrint(
             'Audio upload failed for ${item.incidentId} (keeping local file '
             'in retry queue): $error',
@@ -337,6 +396,8 @@ class AudioUploadQueue {
       failed: failed,
       remaining: _items.length,
       uploadedIncidentIds: uploadedIncidentIds,
+      uploadedItems: uploadedItems,
+      failedIncidentIds: failedIncidentIds,
       lastError: lastError,
     );
   }

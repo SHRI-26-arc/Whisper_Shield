@@ -2,7 +2,8 @@
 enum EmergencyTriggerSource {
   manualButton('manual_sos', 'Manual SOS button'),
   secretPhrase('codeword', 'Secret phrase'),
-  gesture('gesture', 'Gesture');
+  gesture('gesture', 'Gesture'),
+  quickTile('quick_tile', 'Quick Settings tile');
 
   const EmergencyTriggerSource(this.apiValue, this.label);
 
@@ -16,6 +17,8 @@ enum EmergencyTriggerSource {
         return EmergencyTriggerSource.secretPhrase;
       case 'gesture':
         return EmergencyTriggerSource.gesture;
+      case 'quick_tile':
+        return EmergencyTriggerSource.quickTile;
       case 'manual_sos':
       case 'manual_button':
       default:

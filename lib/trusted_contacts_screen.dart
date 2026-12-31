@@ -1,7 +1,10 @@
 
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import 'services/trusted_contacts_store.dart';
+import 'services/user_name_store.dart';
 
 export 'services/trusted_contacts_store.dart'
     show TrustedContact, normalizePhoneNumber;
@@ -17,14 +20,44 @@ class TrustedContactsScreen extends StatefulWidget {
 class _TrustedContactsScreenState
     extends State<TrustedContactsScreen> {
   static const TrustedContactsStore _store = TrustedContactsStore();
+  static const UserNameStore _nameStore = UserNameStore();
 
   List<TrustedContact> _contacts = [];
   bool _loading = true;
+
+  final TextEditingController _nameController = TextEditingController();
+  Timer? _nameDebounce;
+  bool _nameSaved = false;
 
   @override
   void initState() {
     super.initState();
     _loadContacts();
+    _loadUserName();
+  }
+
+  @override
+  void dispose() {
+    _nameDebounce?.cancel();
+    _nameController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _loadUserName() async {
+    final name = await _nameStore.load();
+    if (!mounted) return;
+    setState(() => _nameController.text = name);
+  }
+
+  /// Auto-saves the name once typing stops, then shows "Save ho gaya / Saved".
+  void _onUserNameChanged(String value) {
+    _nameDebounce?.cancel();
+    if (_nameSaved) setState(() => _nameSaved = false);
+    _nameDebounce = Timer(const Duration(milliseconds: 700), () async {
+      await _nameStore.save(value);
+      if (!mounted) return;
+      setState(() => _nameSaved = true);
+    });
   }
 
   Future<void> _loadContacts() async {
@@ -194,6 +227,38 @@ class _TrustedContactsScreenState
     }
   }
 
+  Widget _nameField() {
+    return Card(
+      margin: const EdgeInsets.fromLTRB(16, 16, 16, 4),
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            TextField(
+              controller: _nameController,
+              onChanged: _onUserNameChanged,
+              textCapitalization: TextCapitalization.words,
+              decoration: const InputDecoration(
+                labelText: 'Apna naam / Your name',
+                hintText: 'Jaise: Shristi',
+                prefixIcon: Icon(Icons.badge_outlined),
+              ),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              _nameSaved ? 'Save ho gaya / Saved' : 'Aapke SOS SMS me ye naam use hoga',
+              style: TextStyle(
+                color: _nameSaved ? Colors.green : Colors.grey,
+                fontSize: 12,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -205,87 +270,94 @@ class _TrustedContactsScreenState
         icon: const Icon(Icons.person_add_alt_1),
         label: const Text('Add contact'),
       ),
-      body: _loading
-          ? const Center(child: CircularProgressIndicator())
-          : _contacts.isEmpty
-              ? Center(
-                  child: Padding(
-                    padding: const EdgeInsets.all(28),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        const Icon(
-                          Icons.contacts_outlined,
-                          size: 64,
-                          color: Color(0xFF7C4DFF),
-                        ),
-                        const SizedBox(height: 16),
-                        const Text(
-                          'No trusted contacts yet',
-                          style: TextStyle(
-                            fontSize: 20,
-                            fontWeight: FontWeight.bold,
+      body: Column(
+        children: [
+          _nameField(),
+          Expanded(
+            child: _loading
+                ? const Center(child: CircularProgressIndicator())
+                : _contacts.isEmpty
+                    ? Center(
+                        child: Padding(
+                          padding: const EdgeInsets.all(28),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const Icon(
+                                Icons.contacts_outlined,
+                                size: 64,
+                                color: Color(0xFF7C4DFF),
+                              ),
+                              const SizedBox(height: 16),
+                              const Text(
+                                'No trusted contacts yet',
+                                style: TextStyle(
+                                  fontSize: 20,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                              const SizedBox(height: 8),
+                              const Text(
+                                'Add people you trust so you can quickly '
+                                'share your emergency message and location.',
+                                textAlign: TextAlign.center,
+                              ),
+                              const SizedBox(height: 18),
+                              FilledButton.icon(
+                                onPressed: () => _editContact(),
+                                icon: const Icon(Icons.add),
+                                label: const Text('Add first contact'),
+                              ),
+                            ],
                           ),
                         ),
-                        const SizedBox(height: 8),
-                        const Text(
-                          'Add people you trust so you can quickly '
-                          'share your emergency message and location.',
-                          textAlign: TextAlign.center,
-                        ),
-                        const SizedBox(height: 18),
-                        FilledButton.icon(
-                          onPressed: () => _editContact(),
-                          icon: const Icon(Icons.add),
-                          label: const Text('Add first contact'),
-                        ),
-                      ],
-                    ),
-                  ),
-                )
-              : ListView.separated(
-                  padding: const EdgeInsets.fromLTRB(16, 16, 16, 90),
-                  itemCount: _contacts.length,
-                  separatorBuilder: (_, __) =>
-                      const SizedBox(height: 10),
-                  itemBuilder: (context, index) {
-                    final contact = _contacts[index];
+                      )
+                    : ListView.separated(
+                        padding: const EdgeInsets.fromLTRB(16, 16, 16, 90),
+                        itemCount: _contacts.length,
+                        separatorBuilder: (_, __) =>
+                            const SizedBox(height: 10),
+                        itemBuilder: (context, index) {
+                          final contact = _contacts[index];
 
-                    return Card(
-                      child: ListTile(
-                        leading: const CircleAvatar(
-                          child: Icon(Icons.person),
-                        ),
-                        title: Text(
-                          contact.name,
-                          style: const TextStyle(
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                        subtitle: Text(contact.phone),
-                        trailing: PopupMenuButton<String>(
-                          onSelected: (action) {
-                            if (action == 'edit') {
-                              _editContact(existing: contact);
-                            } else if (action == 'delete') {
-                              _deleteContact(contact);
-                            }
-                          },
-                          itemBuilder: (_) => const [
-                            PopupMenuItem(
-                              value: 'edit',
-                              child: Text('Edit'),
+                          return Card(
+                            child: ListTile(
+                              leading: const CircleAvatar(
+                                child: Icon(Icons.person),
+                              ),
+                              title: Text(
+                                contact.name,
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                              subtitle: Text(contact.phone),
+                              trailing: PopupMenuButton<String>(
+                                onSelected: (action) {
+                                  if (action == 'edit') {
+                                    _editContact(existing: contact);
+                                  } else if (action == 'delete') {
+                                    _deleteContact(contact);
+                                  }
+                                },
+                                itemBuilder: (_) => const [
+                                  PopupMenuItem(
+                                    value: 'edit',
+                                    child: Text('Edit'),
+                                  ),
+                                  PopupMenuItem(
+                                    value: 'delete',
+                                    child: Text('Delete'),
+                                  ),
+                                ],
+                              ),
                             ),
-                            PopupMenuItem(
-                              value: 'delete',
-                              child: Text('Delete'),
-                            ),
-                          ],
-                        ),
+                          );
+                        },
                       ),
-                    );
-                  },
-                ),
+          ),
+        ],
+      ),
     );
   }
 }

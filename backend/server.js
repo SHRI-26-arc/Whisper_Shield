@@ -90,6 +90,9 @@ function recordLocationUpdate({ incidentId, alertId, location, timestamp }) {
     locationHistory: [point],
     lastLocation: point,
     lastUpdatedAt: ts,
+    acknowledged: false,
+    acknowledgedAt: null,
+    acknowledgedBy: null,
   };
 
   incidents.set(id, minimalIncident);
@@ -235,6 +238,10 @@ app.post('/api/trigger', (req, res) => {
       locationHistory: initialPoint ? [initialPoint] : [],
       lastLocation: initialPoint ?? (alert.location ?? null),
       lastUpdatedAt: triggerTimestamp,
+      // Acknowledgement ("I am coming" button on the tracking page).
+      acknowledged: false,
+      acknowledgedAt: null,
+      acknowledgedBy: null,
     });
   }
 
@@ -271,7 +278,100 @@ app.get('/api/incident/:incidentId', (req, res) => {
     });
   }
 
-  return res.status(200).json(incident);
+  return res.status(200).json(ensureAckFields(incident));
+});
+
+// ------------------------------------------------------------
+// SOS ACKNOWLEDGEMENT ("✓ Main aa raha hoon / I am coming")
+//   POST /api/incidents/:incidentId/acknowledge -> record (works only once)
+//   GET  /api/incidents/:incidentId/acknowledge -> current status (app polls)
+// ------------------------------------------------------------
+
+function ensureAckFields(incident) {
+  if (incident.acknowledged === undefined) incident.acknowledged = false;
+  if (incident.acknowledgedAt === undefined) incident.acknowledgedAt = null;
+  if (incident.acknowledgedBy === undefined) incident.acknowledgedBy = null;
+  return incident;
+}
+
+app.post('/api/incidents/:incidentId/acknowledge', (req, res) => {
+  const incidentId = req.params.incidentId;
+  const incident = incidents.get(incidentId);
+
+  if (!incident) {
+    return res.status(404).json({
+      status: 'ERROR',
+      message: 'Incident not found.',
+      incidentId,
+    });
+  }
+
+  ensureAckFields(incident);
+
+  // The button works ONLY once: a repeat tap is a no-op that simply reports the
+  // original acknowledgement (keeps the first timestamp).
+  if (incident.acknowledged) {
+    return res.status(200).json({
+      status: 'OK',
+      incidentId,
+      acknowledged: true,
+      acknowledgedAt: incident.acknowledgedAt,
+      acknowledgedBy: incident.acknowledgedBy,
+      alreadyAcknowledged: true,
+    });
+  }
+
+  const rawName =
+    req.body && typeof req.body.name === 'string' ? req.body.name.trim() : '';
+  const acknowledgedBy = rawName.length > 0 ? rawName.slice(0, 60) : null;
+
+  incident.acknowledged = true;
+  incident.acknowledgedAt = new Date().toISOString();
+  incident.acknowledgedBy = acknowledgedBy;
+
+  console.log('SOS ACKNOWLEDGED', {
+    incidentId,
+    acknowledgedAt: incident.acknowledgedAt,
+    acknowledgedBy,
+  });
+
+  // Tell the app immediately so it can stop the reminder SMS loop.
+  io.emit('sos-acknowledged', {
+    incidentId,
+    acknowledgedAt: incident.acknowledgedAt,
+    acknowledgedBy,
+  });
+
+  return res.status(200).json({
+    status: 'OK',
+    incidentId,
+    acknowledged: true,
+    acknowledgedAt: incident.acknowledgedAt,
+    acknowledgedBy,
+    alreadyAcknowledged: false,
+  });
+});
+
+app.get('/api/incidents/:incidentId/acknowledge', (req, res) => {
+  const incidentId = req.params.incidentId;
+  const incident = incidents.get(incidentId);
+
+  if (!incident) {
+    return res.status(404).json({
+      status: 'ERROR',
+      message: 'Incident not found.',
+      incidentId,
+    });
+  }
+
+  ensureAckFields(incident);
+
+  return res.status(200).json({
+    incidentId,
+    acknowledged: incident.acknowledged === true,
+    acknowledgedAt: incident.acknowledgedAt,
+    acknowledgedBy: incident.acknowledgedBy,
+  });
 });
 
 app.get('/track/:incidentId', (req, res) => {
@@ -299,6 +399,10 @@ app.get('/track/:incidentId', (req, res) => {
     .unknown { background: #92400e; color: #fef3c7; }
     a.btn { display: block; margin-top: 20px; text-align: center; padding: 12px; border-radius: 10px; background: #7c4dff; color: #fff; text-decoration: none; font-weight: 600; }
     a.btn.disabled { background: #4b5563; pointer-events: none; }
+    button.ack { display: block; width: 100%; margin-top: 20px; padding: 20px 12px; border: 0; border-radius: 14px; background: #16a34a; color: #fff; font-size: 18px; font-weight: 800; cursor: pointer; }
+    button.ack:disabled { background: #4b5563; cursor: default; }
+    .ack-done { margin-top: 18px; padding: 16px; border-radius: 12px; background: #14532d; border: 1px solid #16a34a; color: #dcfce7; font-weight: 700; text-align: center; }
+    .ack-done.hidden { display: none; }
     .footer { margin-top: 14px; font-size: 12px; color: #a89999; text-align: center; }
   </style>
 </head>
@@ -327,6 +431,10 @@ app.get('/track/:incidentId', (req, res) => {
       <span class="value" id="count">-</span>
     </div>
     <a id="mapsLink" class="btn disabled" href="#" target="_blank" rel="noopener noreferrer">Open in Google Maps</a>
+    <button id="ackBtn" class="ack">&#10003; Main aa raha hoon / I am coming</button>
+    <div id="ackDone" class="ack-done hidden">
+      Dhanyavaad. Ab reminder band ho gaya. / Thank you. Reminders stopped.
+    </div>
     <div class="footer" id="note">Auto-refreshes every 10 seconds.</div>
   </div>
   <script src="/socket.io/socket.io.js"></script>
@@ -334,6 +442,49 @@ app.get('/track/:incidentId', (req, res) => {
     const encodedIncidentId = ${encodedId};
     const incidentId = decodeURIComponent(encodedIncidentId);
     const apiUrl = '/api/incident/' + encodedIncidentId;
+
+    const ackBtn = document.getElementById('ackBtn');
+    const ackDone = document.getElementById('ackDone');
+
+    // Shows the "thank you" state and hides/disables the button. Safe to call
+    // repeatedly (e.g. from the 10s refresh or a socket event).
+    function applyAck(data) {
+      ackBtn.style.display = 'none';
+      ackBtn.disabled = true;
+      ackDone.classList.remove('hidden');
+      if (data && data.acknowledgedAt) {
+        ackDone.textContent =
+          'Dhanyavaad. Ab reminder band ho gaya. / Thank you. Reminders stopped. (' +
+          new Date(data.acknowledgedAt).toLocaleString() + ')';
+      }
+    }
+
+    // The button works only ONCE. The backend also ignores repeat taps.
+    ackBtn.addEventListener('click', async () => {
+      ackBtn.disabled = true;
+      const note = document.getElementById('note');
+      try {
+        const res = await fetch(
+          '/api/incidents/' + encodedIncidentId + '/acknowledge',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({}),
+          }
+        );
+        const data = await res.json().catch(() => ({}));
+        if (res.ok) {
+          applyAck(data);
+        } else {
+          ackBtn.disabled = false;
+          note.textContent =
+            'Could not record acknowledgement (HTTP ' + res.status + '). Please try again.';
+        }
+      } catch (err) {
+        ackBtn.disabled = false;
+        note.textContent = 'Network error. Please try again.';
+      }
+    });
 
     function setBadge(text, cls) {
       const el = document.getElementById('status');
@@ -383,6 +534,10 @@ app.get('/track/:incidentId', (req, res) => {
           data.lastUpdatedAt,
           Array.isArray(data.locationHistory) ? data.locationHistory.length : 0
         );
+        // Reflect an acknowledgement that happened earlier (or on another phone).
+        if (data.acknowledged) {
+          applyAck({ acknowledgedAt: data.acknowledgedAt });
+        }
         note.textContent = 'Last checked: ' + new Date().toLocaleTimeString() + ' (auto-refreshes every 10s)';
       } catch (err) {
         note.textContent = 'Network error. Retrying in 10 seconds...';
@@ -401,6 +556,10 @@ app.get('/track/:incidentId', (req, res) => {
         applyLocation(data.location, data.timestamp);
         document.getElementById('note').textContent =
           'Live update received ' + new Date().toLocaleTimeString();
+      });
+      socket.on('sos-acknowledged', (data) => {
+        if (!data || data.incidentId !== incidentId) return;
+        applyAck(data);
       });
     } catch (err) {
       // Socket.IO unavailable — the 10s polling above still keeps it fresh.

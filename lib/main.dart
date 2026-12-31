@@ -10,10 +10,106 @@ import 'package:speech_to_text/speech_to_text.dart';
 import 'app_config.dart';
 import 'firebase_options.dart';
 import 'models/emergency_incident.dart';
+import 'recordings_screen.dart';
 import 'services/emergency_service.dart';
 import 'trusted_contacts_screen.dart';
 
 export 'app_config.dart';
+
+// ============================================================
+// FUZZY SECRET-PHRASE MATCHING
+// ============================================================
+
+/// Lower-cases [input], strips punctuation and collapses whitespace so that
+/// speech-recognition variations ("Whisper Shield!", "whisper-shield.") can be
+/// compared consistently.
+String _normalizeHeardText(String input) {
+  final lowered = input.toLowerCase();
+  final withoutPunctuation = lowered.replaceAll(RegExp(r'[^a-z0-9\s]'), ' ');
+  return withoutPunctuation.replaceAll(RegExp(r'\s+'), ' ').trim();
+}
+
+/// Levenshtein edit distance between [a] and [b].
+int _editDistance(String a, String b) {
+  if (a == b) return 0;
+  if (a.isEmpty) return b.length;
+  if (b.isEmpty) return a.length;
+
+  var previous = List<int>.generate(b.length + 1, (i) => i);
+  var current = List<int>.filled(b.length + 1, 0);
+
+  for (var i = 0; i < a.length; i++) {
+    current[0] = i + 1;
+    for (var j = 0; j < b.length; j++) {
+      final cost = a.codeUnitAt(i) == b.codeUnitAt(j) ? 0 : 1;
+      final deletion = current[j] + 1;
+      final insertion = previous[j + 1] + 1;
+      final substitution = previous[j] + cost;
+      var best = deletion < insertion ? deletion : insertion;
+      if (substitution < best) best = substitution;
+      current[j + 1] = best;
+    }
+    final swap = previous;
+    previous = current;
+    current = swap;
+  }
+
+  return previous[b.length];
+}
+
+/// Returns true when [rawText] (a partial OR final recognition result) should
+/// trigger the secret-phrase SOS. Matching is deliberately fuzzy because the
+/// on-device recogniser frequently mishears "whisper shield".
+bool _matchesSecretPhrase(String rawText) {
+  final normalized = _normalizeHeardText(rawText);
+  if (normalized.isEmpty) return false;
+
+  // (a) Normalised text contains the exact phrase (with or without a space).
+  if (normalized.contains(AppConfig.secretPhrase) ||
+      normalized.contains('whispershield')) {
+    return true;
+  }
+
+  // Backwards-compatible: the recogniser often renders "shield" as "field".
+  if (normalized.contains('whisper field')) return true;
+
+  final joined = normalized.replaceAll(' ', '');
+
+  // (c) Known single-word mishears of "whispershield".
+  const knownMishears = <String>[
+    'disparshield',
+    'vispershield',
+    'wispershield',
+    'whispersheild',
+    'whispercheild',
+  ];
+  for (final mishear in knownMishears) {
+    if (joined.contains(mishear)) return true;
+  }
+
+  // (c) Joined text close enough to "whispershield".
+  if (joined.contains('shield') &&
+      _editDistance(joined, 'whispershield') <= 4) {
+    return true;
+  }
+
+  // (b) "shield" heard together with a whisper-like word anywhere in the result.
+  if (normalized.contains('shield')) {
+    const whisperLike = <String>[
+      'whisper', // also matches "whispering", "whispered"
+      'dispar',
+      'visper',
+      'wisper',
+      'mister',
+    ];
+    for (final word in whisperLike) {
+      if (normalized.contains(word)) return true;
+    }
+  }
+
+  return false;
+}
+
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -59,7 +155,8 @@ class HomeScreen extends StatefulWidget {
   State<HomeScreen> createState() => _HomeScreenState();
 }
 
-class _HomeScreenState extends State<HomeScreen> {
+class _HomeScreenState extends State<HomeScreen>
+    with WidgetsBindingObserver {
   // CENTRAL EMERGENCY CORE ENGINE
   final EmergencyService _emergencyService = EmergencyService.instance;
 
@@ -71,8 +168,63 @@ class _HomeScreenState extends State<HomeScreen> {
   // SECRET PHRASE
   final SpeechToText _speechToText = SpeechToText();
   bool _keywordListening = false;
-  String _keywordStatus = 'Starting...';
   bool _shouldKeepKeywordListening = true;
+
+  // The speech recogniser ends and is restarted every few seconds (that is how
+  // continuous keyword spotting works), so its UI state is published through
+  // ValueNotifiers: only the keyword status card rebuilds, never the whole
+  // screen. Using setState here made the entire home layout rebuild on every
+  // recogniser cycle (the "vibrating" UI).
+  final ValueNotifier<bool> _keywordListeningNotifier =
+      ValueNotifier<bool>(false);
+  final ValueNotifier<String> _keywordStatusNotifier =
+      ValueNotifier<String>('Starting...');
+
+  void _publishKeywordState({bool? listening, String? status}) {
+    if (!mounted) return;
+    if (listening != null) {
+      _keywordListening = listening;
+      _keywordListeningNotifier.value = listening;
+    }
+    if (status != null) {
+      _keywordStatusNotifier.value = status;
+    }
+  }
+
+  // ==========================================================
+  // QUICK SETTINGS TILE (ANDROID)
+  // ==========================================================
+
+  /// Bridge to the native `SosTileService`. The tile launches MainActivity with
+  /// the `trigger_sos` extra; native stores it until Flutter consumes it.
+  static const MethodChannel _quickTileChannel =
+      MethodChannel('whisper_shield/quick_tile');
+
+  /// Consumes a pending Quick Settings tile tap (if any) and starts the SAME
+  /// SOS flow used by the manual button and the secret phrase. The
+  /// `_triggerSosCountdown` guard prevents a second SOS while one is running.
+  Future<void> _checkQuickTileTrigger() async {
+    if (kIsWeb) return;
+
+    try {
+      final bool pending = await _quickTileChannel
+              .invokeMethod<bool>('consumeSosTrigger') ??
+          false;
+
+      if (!pending || !mounted) return;
+
+      debugPrint('QUICK TILE: SOS trigger received');
+
+      await _triggerSosCountdown(
+        source: EmergencyTriggerSource.quickTile,
+        seconds: 5,
+      );
+    } on MissingPluginException {
+      // Platform channel unavailable (e.g. unit tests / non-Android).
+    } catch (error) {
+      debugPrint('Quick tile trigger error: $error');
+    }
+  }
 
   // ==========================================================
   // INITIALIZATION
@@ -81,9 +233,31 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     unawaited(_emergencyService.initialize());
     _initializeKeywordSpotting();
     _initializeFirebaseMessaging();
+
+    // A Quick Settings tile tap that launched the app (cold start) is picked up
+    // here; taps received while running arrive via the method-call handler.
+    _quickTileChannel.setMethodCallHandler((call) async {
+      if (call.method == 'sosTriggered') {
+        await _checkQuickTileTrigger();
+      }
+    });
+    unawaited(_checkQuickTileTrigger());
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    super.didChangeAppLifecycleState(state);
+    // Returning to the foreground: retry the real-time socket if it dropped
+    // while the app was backgrounded (e.g. internet was off). Non-blocking.
+    if (state == AppLifecycleState.resumed) {
+      _emergencyService.ensureSocketConnected();
+      // The tile may have launched/resumed us with a pending `trigger_sos`.
+      unawaited(_checkQuickTileTrigger());
+    }
   }
 
   // ==========================================================
@@ -149,9 +323,13 @@ class _HomeScreenState extends State<HomeScreen> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _shouldKeepKeywordListening = false;
     _countdownTimer?.cancel();
     _speechToText.stop();
+    _quickTileChannel.setMethodCallHandler(null);
+    _keywordListeningNotifier.dispose();
+    _keywordStatusNotifier.dispose();
     super.dispose();
   }
 
@@ -161,11 +339,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Future<void> _initializeKeywordSpotting() async {
     if (kIsWeb) {
-      if (mounted) {
-        setState(() {
-          _keywordStatus = 'Keyword spotting requires Android/iOS';
-        });
-      }
+      _publishKeywordState(status: 'Keyword spotting requires Android/iOS');
       return;
     }
 
@@ -195,11 +369,9 @@ class _HomeScreenState extends State<HomeScreen> {
         debugPrint('Speech error: $error');
         _keywordListening = false;
 
-        if (mounted) {
-          setState(() {
-            _keywordStatus = 'Keyword detection temporarily unavailable';
-          });
-        }
+        _publishKeywordState(
+          status: 'Keyword detection temporarily unavailable',
+        );
 
         if (_shouldKeepKeywordListening &&
             !_emergencyService.sosActive &&
@@ -218,11 +390,7 @@ class _HomeScreenState extends State<HomeScreen> {
     );
 
     if (!available) {
-      if (mounted) {
-        setState(() {
-          _keywordStatus = 'Microphone permission needed';
-        });
-      }
+      _publishKeywordState(status: 'Microphone permission needed');
       return;
     }
 
@@ -235,12 +403,10 @@ class _HomeScreenState extends State<HomeScreen> {
     _shouldKeepKeywordListening = true;
 
     if (!_speechToText.isAvailable) {
-      if (mounted) {
-        setState(() {
-          _keywordListening = false;
-          _keywordStatus = 'Speech recognition unavailable';
-        });
-      }
+      _publishKeywordState(
+        listening: false,
+        status: 'Speech recognition unavailable',
+      );
       return;
     }
 
@@ -258,13 +424,18 @@ class _HomeScreenState extends State<HomeScreen> {
           cancelOnError: false,
         ),
         onResult: (result) {
-          final String text = result.recognizedWords.toLowerCase().trim();
+          final String heard = result.recognizedWords.trim();
+          if (heard.isEmpty) return;
 
-          debugPrint('Heard: $text');
+          // Evaluated for BOTH partial and final results (partialResults is on),
+          // so SOS fires as soon as the phrase is heard, not only at the end.
+          debugPrint(
+            'Heard: $heard (normalized: ${_normalizeHeardText(heard)}, '
+            'final: ${result.finalResult})',
+          );
 
-          if (text.contains(AppConfig.secretPhrase) ||
-              text.contains('whisper field') ||
-              (text.contains('whisper') && text.contains('shield'))) {
+          if (_matchesSecretPhrase(heard)) {
+            debugPrint('KEYWORD MATCH (fuzzy): $heard');
             _triggerSosCountdown(
               source: EmergencyTriggerSource.secretPhrase,
               seconds: 3,
@@ -273,21 +444,15 @@ class _HomeScreenState extends State<HomeScreen> {
         },
       );
 
-      if (mounted) {
-        setState(() {
-          _keywordListening = true;
-          _keywordStatus = 'Listening for "${AppConfig.secretPhrase}"';
-        });
-      }
+      _publishKeywordState(
+        listening: true,
+        status: 'Listening for "${AppConfig.secretPhrase}"',
+      );
     } catch (error) {
       debugPrint('Keyword listener error: $error');
       _keywordListening = false;
 
-      if (mounted) {
-        setState(() {
-          _keywordStatus = 'Restarting keyword protection...';
-        });
-      }
+      _publishKeywordState(status: 'Restarting keyword protection...');
 
       if (_shouldKeepKeywordListening &&
           !_emergencyService.sosActive &&
@@ -312,12 +477,10 @@ class _HomeScreenState extends State<HomeScreen> {
       await _speechToText.stop();
     } catch (_) {}
 
-    if (mounted) {
-      setState(() {
-        _keywordListening = false;
-        _keywordStatus = 'Keyword protection paused';
-      });
-    }
+    _publishKeywordState(
+      listening: false,
+      status: 'Keyword protection paused',
+    );
   }
 
   // ==========================================================
@@ -619,6 +782,30 @@ class _HomeScreenState extends State<HomeScreen> {
                   ),
                   const SizedBox(height: 14),
                   _sectionCard(
+                    icon: Icons.mic_rounded,
+                    title: 'Recordings',
+                    subtitle:
+                        'Play or delete emergency recordings saved on this device.',
+                    onTap: () async {
+                      // Release the microphone / audio focus while the user
+                      // plays recordings, then restore the secret-phrase
+                      // listener on the way back. Without this the recogniser
+                      // keeps re-grabbing audio focus every few seconds and
+                      // playback pauses/resumes in a loop.
+                      await _stopKeywordListening();
+                      if (!context.mounted) return;
+                      await Navigator.push(
+                        context,
+                        MaterialPageRoute(
+                          builder: (_) => const RecordingsScreen(),
+                        ),
+                      );
+                      if (!mounted) return;
+                      await _startKeywordListening();
+                    },
+                  ),
+                  const SizedBox(height: 14),
+                  _sectionCard(
                     icon: Icons.settings_rounded,
                     title: 'Settings',
                     subtitle: 'Manage preferences.',
@@ -733,58 +920,81 @@ class _HomeScreenState extends State<HomeScreen> {
   // ==========================================================
 
   Widget _keywordStatusCard() {
-    final active = _keywordListening;
-
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.all(18),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(20),
-        border: Border.all(
-          color: active ? Colors.green.shade200 : Colors.orange.shade200,
-        ),
-      ),
-      child: Row(
-        children: [
-          Container(
-            width: 48,
-            height: 48,
-            decoration: BoxDecoration(
-              color: active ? Colors.green.shade50 : Colors.orange.shade50,
-              shape: BoxShape.circle,
-            ),
-            child: Icon(
-              active ? Icons.graphic_eq : Icons.mic_off,
-              color: active ? Colors.green : Colors.orange,
-            ),
-          ),
-          const SizedBox(width: 14),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text(
-                  'Secret Phrase Protection',
-                  style: TextStyle(
-                    fontWeight: FontWeight.bold,
-                    fontSize: 16,
-                  ),
+    // Scoped to the two keyword notifiers: the rest of the home screen is not
+    // rebuilt when the recogniser cycles (which happens every few seconds).
+    return ValueListenableBuilder<bool>(
+      valueListenable: _keywordListeningNotifier,
+      builder: (context, active, _) {
+        return ValueListenableBuilder<String>(
+          valueListenable: _keywordStatusNotifier,
+          builder: (context, status, _) {
+            return Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(18),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(20),
+                border: Border.all(
+                  color:
+                      active ? Colors.green.shade200 : Colors.orange.shade200,
                 ),
-                const SizedBox(height: 5),
-                Text(
-                  _keywordStatus,
-                  style: TextStyle(
-                    color: Colors.grey.shade600,
-                    fontSize: 13,
+              ),
+              child: Row(
+                children: [
+                  Container(
+                    width: 48,
+                    height: 48,
+                    decoration: BoxDecoration(
+                      color:
+                          active ? Colors.green.shade50 : Colors.orange.shade50,
+                      shape: BoxShape.circle,
+                    ),
+                    child: Icon(
+                      active ? Icons.graphic_eq : Icons.mic_off,
+                      color: active ? Colors.green : Colors.orange,
+                    ),
                   ),
-                ),
-              ],
-            ),
-          ),
-          if (active) const Icon(Icons.check_circle, color: Colors.green),
-        ],
-      ),
+                  const SizedBox(width: 14),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text(
+                          'Secret Phrase Protection',
+                          style: TextStyle(
+                            fontWeight: FontWeight.bold,
+                            fontSize: 16,
+                          ),
+                        ),
+                        const SizedBox(height: 5),
+                        Text(
+                          status,
+                          style: TextStyle(
+                            color: Colors.grey.shade600,
+                            fontSize: 13,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  // Reserve the icon's place so showing/hiding it never
+                  // changes the row width (and therefore never re-wraps the
+                  // status text or shifts the layout below).
+                  SizedBox(
+                    width: 24,
+                    child: active
+                        ? const Icon(
+                            Icons.check_circle,
+                            color: Colors.green,
+                          )
+                        : null,
+                  ),
+                ],
+              ),
+            );
+          },
+        );
+      },
     );
   }
 
@@ -861,6 +1071,14 @@ class _HomeScreenState extends State<HomeScreen> {
                 _emergencyService.backendStatus,
                 _emergencyService.alertSentToBackend,
               ),
+              if (_emergencyService.sosAcknowledged) ...[
+                const SizedBox(height: 8),
+                _miniStatus(
+                  'Acknowledged',
+                  _emergencyService.acknowledgementMessage,
+                  true,
+                ),
+              ],
               const SizedBox(height: 8),
             ],
             _miniStatus(
@@ -1193,6 +1411,15 @@ class EmergencyScreen extends StatelessWidget {
                       status: emergencyService.backendStatus,
                       active: emergencyService.alertSentToBackend,
                     ),
+                    if (emergencyService.sosAcknowledged) ...[
+                      const SizedBox(height: 15),
+                      _statusTile(
+                        icon: Icons.visibility,
+                        title: 'SOS Acknowledged',
+                        status: emergencyService.acknowledgementMessage,
+                        active: true,
+                      ),
+                    ],
                     const SizedBox(height: 15),
                     _statusTile(
                       icon: Icons.cloud_upload,
