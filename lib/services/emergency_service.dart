@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
+import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:geolocator/geolocator.dart';
@@ -49,7 +50,11 @@ class EmergencyService extends ChangeNotifier {
   final Random _random = Random();
 
   socket_io_client.Socket? _socket;
-  Timer? _liveLocationTimer;
+
+  // Foreground location stream (survives screen lock / app backgrounding while
+  // SOS is ACTIVE). Replaces the old Timer.periodic loop.
+  StreamSubscription<Position>? _liveLocationSubscription;
+  bool _liveLocationActive = false;
 
   bool _initialized = false;
   bool _sosActive = false;
@@ -281,7 +286,9 @@ class EmergencyService extends ChangeNotifier {
       }
 
       // Start 30-second live location tracking while SOS is ACTIVE.
-      _startLiveLocationUpdates();
+      // Runs as an Android foreground service so it keeps updating when the
+      // screen is locked / the app is backgrounded.
+      unawaited(_startLiveLocationUpdates());
 
       notifyListeners();
       return _currentIncident;
@@ -366,21 +373,96 @@ class EmergencyService extends ChangeNotifier {
   // 30-SECOND LIVE LOCATION TRACKING
   // ---------------------------------------------------------------------------
 
-  void _startLiveLocationUpdates() {
+  /// Starts a foreground location stream that keeps delivering GPS updates
+  /// every 30 seconds while SOS is ACTIVE — even when the screen is locked or
+  /// the app is backgrounded. On Android the stream runs inside a foreground
+  /// service (provided by geolocator) with a persistent notification.
+  Future<void> _startLiveLocationUpdates() async {
+    // Prevent duplicate streams if SOS is already active.
+    if (_liveLocationActive) return;
     _stopLiveLocationUpdates();
 
-    _liveLocationTimer = Timer.periodic(
-      AppConfig.liveLocationInterval,
-      (_) => unawaited(_sendLiveLocationUpdate()),
-    );
+    _liveLocationActive = true;
+    _liveLocationStatus = 'Starting live location (background)...';
+    notifyListeners();
+
+    // Android 13+ needs POST_NOTIFICATIONS to show the foreground-service
+    // notification. Never block SOS if the user denies it.
+    await _requestNotificationPermission();
+
+    final permission = await _ensureLocationPermission();
+    if (permission == null) {
+      _liveLocationActive = false;
+      _liveLocationStatus = 'Live GPS unavailable (permission missing)';
+      notifyListeners();
+      return;
+    }
+
+    // SOS may have been stopped while we awaited permissions.
+    if (!_sosActive || !_liveLocationActive) return;
+
+    try {
+      final locationSettings = Platform.isAndroid
+          ? AndroidSettings(
+              accuracy: LocationAccuracy.high,
+              distanceFilter: 0,
+              intervalDuration: AppConfig.liveLocationInterval,
+              foregroundNotificationConfig:
+                  const ForegroundNotificationConfig(
+                notificationTitle: 'Whisper Shield SOS Active',
+                notificationText:
+                    'Sharing your live location with your emergency contacts',
+                notificationIcon: AndroidResource(
+                  name: 'ic_launcher',
+                  defType: 'mipmap',
+                ),
+                enableWakeLock: true,
+                setOngoing: true,
+              ),
+            )
+          : const LocationSettings(
+              accuracy: LocationAccuracy.high,
+              distanceFilter: 0,
+            );
+
+      _liveLocationSubscription = Geolocator.getPositionStream(
+        locationSettings: locationSettings,
+      ).listen(
+        _onLivePosition,
+        onError: (Object error) {
+          debugPrint('Live location stream error: $error');
+          _liveLocationStatus = 'Live GPS error (retrying automatically)';
+          notifyListeners();
+        },
+        cancelOnError: false,
+      );
+
+      _liveLocationStatus = 'Live location active (foreground service)';
+      notifyListeners();
+    } catch (error) {
+      debugPrint('Failed to start live location stream: $error');
+      _liveLocationActive = false;
+      _liveLocationStatus = 'Live GPS unavailable';
+      notifyListeners();
+    }
   }
 
   void _stopLiveLocationUpdates() {
-    _liveLocationTimer?.cancel();
-    _liveLocationTimer = null;
+    final subscription = _liveLocationSubscription;
+    _liveLocationSubscription = null;
+    _liveLocationActive = false;
+    if (subscription != null) {
+      unawaited(subscription.cancel());
+    }
   }
 
-  Future<void> _sendLiveLocationUpdate() async {
+  void _onLivePosition(Position position) {
+    unawaited(_sendLiveLocationUpdate(position));
+  }
+
+  /// Sends one live location update for the active incident. Failures are
+  /// logged and swallowed so the stream (and SOS) keep running.
+  Future<void> _sendLiveLocationUpdate(Position position) async {
     if (!_sosActive) {
       _stopLiveLocationUpdates();
       return;
@@ -389,12 +471,7 @@ class EmergencyService extends ChangeNotifier {
     final incident = _currentIncident;
     if (incident == null) return;
 
-    final location = await _getCurrentLocation();
-    if (location == null) {
-      _liveLocationStatus = 'Live GPS unavailable (retrying in 30s)';
-      notifyListeners();
-      return;
-    }
+    final location = _toIncidentLocation(position);
 
     final updatedCount = incident.locationUpdateCount + 1;
     final updatedIncident = incident.copyWith(
@@ -809,6 +886,48 @@ class EmergencyService extends ChangeNotifier {
         .toRadixString(16)
         .padLeft(6, '0');
     return 'ws_${timestampUtc.millisecondsSinceEpoch}_$suffix';
+  }
+
+  /// Requests POST_NOTIFICATIONS on Android 13+ so the foreground-service
+  /// notification can be shown. Never throws and never blocks SOS if denied.
+  Future<void> _requestNotificationPermission() async {
+    if (!Platform.isAndroid) return;
+    try {
+      await FirebaseMessaging.instance.requestPermission(
+        alert: true,
+        badge: true,
+        sound: true,
+      );
+    } catch (error) {
+      debugPrint('Notification permission request failed: $error');
+    }
+  }
+
+  /// Ensures location services are on and permission is granted.
+  /// Returns null when GPS cannot be used (SOS keeps running regardless).
+  Future<LocationPermission?> _ensureLocationPermission() async {
+    try {
+      if (!await Geolocator.isLocationServiceEnabled()) {
+        debugPrint('Location services are disabled.');
+        return null;
+      }
+
+      var permission = await Geolocator.checkPermission();
+      if (permission == LocationPermission.denied) {
+        permission = await Geolocator.requestPermission();
+      }
+
+      if (permission == LocationPermission.denied ||
+          permission == LocationPermission.deniedForever) {
+        debugPrint('Location permission unavailable.');
+        return null;
+      }
+
+      return permission;
+    } catch (error) {
+      debugPrint('Location permission error: $error');
+      return null;
+    }
   }
 
   Future<IncidentLocation?> _getCurrentLocation() async {
