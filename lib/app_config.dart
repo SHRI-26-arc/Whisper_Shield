@@ -25,14 +25,21 @@ class AppConfig {
       '$backendUrl/api/incidents/$incidentId/acknowledge';
 
   static const String secretPhrase = 'whisper shield';
-  static const Duration liveLocationInterval = Duration(seconds: 30);
+
+  /// Live GPS update cadence while SOS is ACTIVE (10s for smooth tracking).
+  static const Duration liveLocationInterval = Duration(seconds: 10);
+
+  /// Background retry cadence for the backend SOS alert while it is
+  /// unreachable (unchanged, independent of the live-location cadence).
+  static const Duration backendRetryInterval = Duration(seconds: 30);
 
   /// Repeat-SMS ("until acknowledged") timings.
-  /// The first [maxFastReminders] reminders go every [reminderInterval], then
-  /// reminders slow down to [slowReminderInterval] until acknowledged.
-  static const Duration reminderInterval = Duration(seconds: 30);
-  static const int maxFastReminders = 10;
-  static const Duration slowReminderInterval = Duration(minutes: 5);
+  /// The first [maxFastReminders] reminders go every [reminderInterval]
+  /// (10s x 6 = first 60 seconds), then reminders slow down to
+  /// [slowReminderInterval] (1 minute) until acknowledged.
+  static const Duration reminderInterval = Duration(seconds: 10);
+  static const int maxFastReminders = 6;
+  static const Duration slowReminderInterval = Duration(minutes: 1);
 
   /// Fallback acknowledgement poll interval (only used while SOS is active and
   /// the acknowledgement has not arrived over Socket.IO yet).

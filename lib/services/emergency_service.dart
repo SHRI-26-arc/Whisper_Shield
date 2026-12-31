@@ -427,8 +427,8 @@ class EmergencyService extends ChangeNotifier {
       _backendStatus = 'Preparing emergency alert...';
       _audioUploadStatus = 'Recording locally (uploads when SOS ends)';
       _liveLocationStatus = initialLocation == null
-          ? 'Waiting for GPS (updates every 30s)...'
-          : 'Initial GPS captured (updates every 30s)';
+          ? 'Waiting for GPS (updates every 10s)...'
+          : 'Initial GPS captured (updates every 10s)';
       await _saveIncident(incident);
       notifyListeners();
 
@@ -471,7 +471,7 @@ class EmergencyService extends ChangeNotifier {
       ));
 
       // "Repeat SMS until acknowledged": start the reminder loop right after the
-      // first SMS is fired so the first reminder goes out ~30s later, and start
+      // first SMS is fired so the first reminder goes out ~10s later, and start
       // the acknowledgement poll so an "I am coming" tap stops it immediately.
       _startReminderSms();
       _startAckPolling();
@@ -585,11 +585,11 @@ class EmergencyService extends ChangeNotifier {
   }
 
   // ---------------------------------------------------------------------------
-  // 30-SECOND LIVE LOCATION TRACKING
+  // 10-SECOND LIVE LOCATION TRACKING
   // ---------------------------------------------------------------------------
 
   /// Starts a foreground location stream that keeps delivering GPS updates
-  /// every 30 seconds while SOS is ACTIVE — even when the screen is locked or
+  /// every 10 seconds while SOS is ACTIVE — even when the screen is locked or
   /// the app is backgrounded. On Android the stream runs inside a foreground
   /// service (provided by geolocator) with a persistent notification.
   Future<void> _startLiveLocationUpdates() async {
@@ -1080,8 +1080,8 @@ class EmergencyService extends ChangeNotifier {
         'Live location: $trackingUrl Link kholke button dabao.';
   }
 
-  /// Exact REMINDER-SMS text (repeat every 30s, then every 5min, until the
-  /// trusted contact taps "I am coming" on the tracking page).
+  /// Exact REMINDER-SMS text (repeat every 10s for the first 6, then every
+  /// 1 min, until the trusted contact taps "I am coming" on the tracking page).
   String _buildReminderSmsMessage() {
     final incidentId = _currentIncident?.incidentId ?? 'N/A';
     final trackingUrl = '${AppConfig.backendUrl}/track/$incidentId';
@@ -1187,7 +1187,7 @@ class EmergencyService extends ChangeNotifier {
   void _startOfflineRetry() {
     _stopOfflineRetry();
     _offlineRetryTimer = Timer.periodic(
-      AppConfig.liveLocationInterval,
+      AppConfig.backendRetryInterval,
       (_) => unawaited(_attemptBackendRecovery()),
     );
   }
@@ -1290,9 +1290,10 @@ class EmergencyService extends ChangeNotifier {
   // ---------------------------------------------------------------------------
 
   /// Starts (or restarts) the reminder loop. The first reminder fires after
-  /// [AppConfig.reminderInterval] (30s); after [AppConfig.maxFastReminders]
-  /// (10) reminders the interval slows to [AppConfig.slowReminderInterval]
-  /// (5 min). The loop stops on acknowledgement, [endSos] or [dispose].
+  /// [AppConfig.reminderInterval] (10s); after [AppConfig.maxFastReminders]
+  /// (6) reminders — i.e. the first 60 seconds — the interval slows to
+  /// [AppConfig.slowReminderInterval] (1 min). The loop stops on
+  /// acknowledgement, [endSos] or [dispose].
   void _startReminderSms() {
     _stopReminderSms();
     _reminderCount = 0;

@@ -403,13 +403,22 @@ app.get('/track/:incidentId', (req, res) => {
     button.ack:disabled { background: #4b5563; cursor: default; }
     .ack-done { margin-top: 18px; padding: 16px; border-radius: 12px; background: #14532d; border: 1px solid #16a34a; color: #dcfce7; font-weight: 700; text-align: center; }
     .ack-done.hidden { display: none; }
+    #mapWrap { position: relative; margin: 4px 0 18px; }
+    #map { height: 300px; width: 100%; border-radius: 14px; background: #1b0f0f; }
+    .follow { position: absolute; right: 10px; bottom: 10px; z-index: 1000; padding: 8px 12px; border: 0; border-radius: 999px; background: #7c4dff; color: #fff; font-size: 13px; font-weight: 700; cursor: pointer; box-shadow: 0 2px 8px rgba(0,0,0,0.45); }
+    .follow.off { background: #4b5563; }
     .footer { margin-top: 14px; font-size: 12px; color: #a89999; text-align: center; }
   </style>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
 </head>
 <body>
   <div class="card">
     <h1>Whisper Shield Live Tracking</h1>
     <p class="muted">Incident: ${safeId}</p>
+    <div id="mapWrap">
+      <div id="map"></div>
+      <button id="followBtn" class="follow">Follow / Follow karo</button>
+    </div>
     <div class="row">
       <span class="label">Status</span>
       <span class="value"><span id="status" class="badge unknown">Loading...</span></span>
@@ -437,6 +446,7 @@ app.get('/track/:incidentId', (req, res) => {
     </div>
     <div class="footer" id="note">Auto-refreshes every 10 seconds.</div>
   </div>
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
   <script src="/socket.io/socket.io.js"></script>
   <script>
     const encodedIncidentId = ${encodedId};
@@ -513,6 +523,175 @@ app.get('/track/:incidentId', (req, res) => {
       }
     }
 
+    // ---------- Smooth live map (WhatsApp-style marker animation) ----------
+    const ANIM_MS = 9000;   // each hop animates over 9 seconds
+    let map = null;
+    let marker = null;
+    let accCircle = null;
+    let trailLine = null;
+    let mapReady = false;
+    let follow = true;      // auto-follow until the user drags the map
+    let currentPos = null;  // { lat, lng } currently drawn (animated) position
+    let lastTarget = null;  // last requested target (dedupe repeats)
+    let animRaf = null;     // active requestAnimationFrame handle
+    let lastTrailAt = 0;
+    let seeded = false;
+
+    function easeInOut(t) {
+      return t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+    }
+
+    function setFollowButton() {
+      const b = document.getElementById('followBtn');
+      if (!b) return;
+      b.textContent = follow
+        ? 'Following / Follow ho raha hai'
+        : 'Follow / Follow karo';
+      b.className = follow ? 'follow' : 'follow off';
+    }
+
+    function initMap() {
+      if (typeof L === 'undefined') return;  // CDN blocked -> page still works
+      map = L.map('map', { zoomControl: true });
+      L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+        maxZoom: 19,
+        attribution: '&copy; OpenStreetMap contributors',
+      }).addTo(map);
+      map.setView([20.5937, 78.9629], 4);    // India, until the first fix
+      trailLine = L.polyline([], {
+        color: '#7c4dff', weight: 3, opacity: 0.55,
+      }).addTo(map);
+      map.on('dragstart', () => { follow = false; setFollowButton(); });
+      mapReady = true;
+      setFollowButton();
+    }
+
+    document.getElementById('followBtn').addEventListener('click', () => {
+      follow = true;
+      setFollowButton();
+      if (mapReady && currentPos) {
+        map.setView(
+          [currentPos.lat, currentPos.lng],
+          Math.max(map.getZoom(), 16)
+        );
+      }
+    });
+
+    function drawMarkerAt(lat, lng, accuracy) {
+      if (!mapReady) return;
+      const ll = [lat, lng];
+      if (!marker) {
+        marker = L.circleMarker(ll, {
+          radius: 7, color: '#ffffff', weight: 3,
+          fillColor: '#dc2626', fillOpacity: 1,
+        }).addTo(map);
+      } else {
+        marker.setLatLng(ll);
+      }
+      // Accuracy circle (when reported) moves with the marker.
+      if (typeof accuracy === 'number' && accuracy > 0) {
+        if (!accCircle) {
+          accCircle = L.circle(ll, {
+            radius: accuracy, color: '#dc2626', weight: 1,
+            fillColor: '#dc2626', fillOpacity: 0.12,
+          }).addTo(map);
+        } else {
+          accCircle.setLatLng(ll);
+          accCircle.setRadius(accuracy);
+        }
+      }
+    }
+
+    function pushTrail(lat, lng, force) {
+      if (!mapReady || !trailLine) return;
+      const now = performance.now();
+      if (!force && now - lastTrailAt < 300) return;  // throttle trail points
+      lastTrailAt = now;
+      trailLine.addLatLng([lat, lng]);
+    }
+
+    function stopAnim() {
+      if (animRaf) { cancelAnimationFrame(animRaf); animRaf = null; }
+    }
+
+    function animateTo(lat, lng, accuracy) {
+      if (!mapReady) return;
+
+      // First fix: place the marker directly, no animation.
+      if (!currentPos) {
+        currentPos = { lat, lng };
+        lastTarget = { lat, lng };
+        seeded = true;
+        drawMarkerAt(lat, lng, accuracy);
+        pushTrail(lat, lng, true);
+        map.setView([lat, lng], 16);
+        return;
+      }
+
+      // Start from the CURRENT animated position, so a tick arriving
+      // mid-animation continues smoothly from where the marker is now.
+      const from = { lat: currentPos.lat, lng: currentPos.lng };
+      const to = { lat, lng };
+      lastTarget = to;
+      stopAnim();
+      const start = performance.now();
+
+      function step(now) {
+        const t = Math.min(1, (now - start) / ANIM_MS);
+        const e = easeInOut(t);
+        const lat2 = from.lat + (to.lat - from.lat) * e;
+        const lng2 = from.lng + (to.lng - from.lng) * e;
+        currentPos = { lat: lat2, lng: lng2 };
+        drawMarkerAt(lat2, lng2, accuracy);
+        pushTrail(lat2, lng2, false);
+        if (follow) map.panTo([lat2, lng2], { animate: false });
+        if (t < 1) {
+          animRaf = requestAnimationFrame(step);
+        } else {
+          animRaf = null;
+          pushTrail(to.lat, to.lng, true);
+        }
+      }
+      animRaf = requestAnimationFrame(step);
+    }
+
+    function handleLocation(loc, accuracyOverride) {
+      if (!mapReady || !loc) return;
+      if (typeof loc.lat !== 'number' || typeof loc.lng !== 'number') return;
+      // Dedupe so the 10s polling never re-animates an unchanged position.
+      if (lastTarget &&
+          Math.abs(lastTarget.lat - loc.lat) < 1e-7 &&
+          Math.abs(lastTarget.lng - loc.lng) < 1e-7) {
+        return;
+      }
+      const accuracy = typeof accuracyOverride === 'number'
+        ? accuracyOverride
+        : (typeof loc.accuracy === 'number' ? loc.accuracy : null);
+      animateTo(loc.lat, loc.lng, accuracy);
+    }
+
+    // Seed marker + trail from stored history (no animation) so a fresh page
+    // load immediately shows the path travelled so far.
+    function seedFromHistory(history) {
+      if (seeded || !mapReady || !Array.isArray(history) || history.length === 0) {
+        return;
+      }
+      const pts = history
+        .filter((p) => p && typeof p.lat === 'number' && typeof p.lng === 'number')
+        .map((p) => [p.lat, p.lng]);
+      if (pts.length === 0) return;
+      seeded = true;
+      trailLine.setLatLngs(pts);
+      const last = history[history.length - 1];
+      const acc = typeof last.accuracy === 'number' ? last.accuracy : null;
+      currentPos = { lat: last.lat, lng: last.lng };
+      lastTarget = { lat: last.lat, lng: last.lng };
+      drawMarkerAt(last.lat, last.lng, acc);
+      map.setView([last.lat, last.lng], 16);
+    }
+
+    initMap();
+
     async function refresh() {
       const note = document.getElementById('note');
       try {
@@ -534,6 +713,10 @@ app.get('/track/:incidentId', (req, res) => {
           data.lastUpdatedAt,
           Array.isArray(data.locationHistory) ? data.locationHistory.length : 0
         );
+        // Map: seed from history (no animation) the first time, then keep the
+        // marker animated as new positions arrive.
+        seedFromHistory(data.locationHistory);
+        handleLocation(data.lastLocation || data.location);
         // Reflect an acknowledgement that happened earlier (or on another phone).
         if (data.acknowledged) {
           applyAck({ acknowledgedAt: data.acknowledgedAt });
@@ -554,6 +737,7 @@ app.get('/track/:incidentId', (req, res) => {
         if (!data || data.incidentId !== incidentId || !data.location) return;
         setBadge('active', 'active');
         applyLocation(data.location, data.timestamp);
+        handleLocation(data.location);
         document.getElementById('note').textContent =
           'Live update received ' + new Date().toLocaleTimeString();
       });
