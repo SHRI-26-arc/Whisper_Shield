@@ -741,6 +741,9 @@ class EmergencyService extends ChangeNotifier {
       _alertSentToBackend = false;
       notifyListeners();
 
+      // Same saved name used in the SOS SMS (empty string when not saved).
+      final savedName = await _userNameStore.load();
+
       final response = await http
           .post(
             Uri.parse(AppConfig.triggerEndpoint),
@@ -748,6 +751,7 @@ class EmergencyService extends ChangeNotifier {
             body: jsonEncode({
               'incidentId': incident.incidentId,
               'triggerType': incident.triggerSource.apiValue,
+              'name': savedName,
               'location': incident.initialLocation?.toApiJson(),
               'isOffline': false,
               'timestamp': incident.startedAt.toUtc().toIso8601String(),

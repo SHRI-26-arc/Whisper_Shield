@@ -220,6 +220,10 @@ app.post('/api/trigger', (req, res) => {
       ? body.timestamp
       : new Date().toISOString();
 
+  // Optional user name (from the app's contacts screen). Empty when not saved.
+  const rawName = typeof body.name === 'string' ? body.name.trim() : '';
+  const incidentName = rawName.length > 0 ? rawName.slice(0, 60) : null;
+
   const alert = {
     ...body,
     alertId,
@@ -231,6 +235,7 @@ app.post('/api/trigger', (req, res) => {
     incidents.set(incidentId, {
       incidentId,
       alertId,
+      name: incidentName,
       triggerType: alert.triggerType ?? null,
       location: initialPoint ?? (alert.location ?? null),
       timestamp: triggerTimestamp,
@@ -386,65 +391,99 @@ app.get('/track/:incidentId', (req, res) => {
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Whisper Shield Live Tracking - ${safeId}</title>
   <style>
-    body { font-family: system-ui, -apple-system, sans-serif; margin: 0; padding: 24px; background: #160909; color: #f5f5f5; }
-    .card { max-width: 480px; margin: 0 auto; background: #261414; border: 1px solid #4a2828; border-radius: 16px; padding: 20px; }
-    h1 { font-size: 20px; margin: 0 0 6px; }
-    .muted { color: #c7b8b8; font-size: 13px; margin: 0 0 18px; }
-    .row { display: flex; justify-content: space-between; padding: 10px 0; border-bottom: 1px solid #3a1f1f; gap: 12px; }
-    .label { color: #c7b8b8; font-size: 14px; }
-    .value { font-weight: 600; font-size: 14px; text-align: right; word-break: break-all; }
-    .badge { display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; text-transform: uppercase; }
-    .active { background: #dc2626; color: #fff; }
-    .ended { background: #374151; color: #e5e7eb; }
-    .unknown { background: #92400e; color: #fef3c7; }
-    a.btn { display: block; margin-top: 20px; text-align: center; padding: 12px; border-radius: 10px; background: #7c4dff; color: #fff; text-decoration: none; font-weight: 600; }
-    a.btn.disabled { background: #4b5563; pointer-events: none; }
-    button.ack { display: block; width: 100%; margin-top: 20px; padding: 20px 12px; border: 0; border-radius: 14px; background: #16a34a; color: #fff; font-size: 18px; font-weight: 800; cursor: pointer; }
-    button.ack:disabled { background: #4b5563; cursor: default; }
-    .ack-done { margin-top: 18px; padding: 16px; border-radius: 12px; background: #14532d; border: 1px solid #16a34a; color: #dcfce7; font-weight: 700; text-align: center; }
+    * { box-sizing: border-box; }
+    body { font-family: system-ui, -apple-system, sans-serif; margin: 0; padding: 16px 16px 130px; background: #eef0f3; color: #1f2937; }
+    .wrap { max-width: 480px; margin: 0 auto; }
+    .banner { background: #dc2626; color: #fff; border-radius: 16px; padding: 18px 16px; box-shadow: 0 8px 20px rgba(220,38,38,0.30); }
+    .banner h1 { margin: 0; font-size: 20px; line-height: 1.35; }
+    .banner .time { margin-top: 8px; font-size: 14px; opacity: 0.95; }
+    .card { background: #fff; border-radius: 16px; padding: 16px; margin-top: 14px; box-shadow: 0 4px 14px rgba(15,23,42,0.08); }
+    .card h2 { margin: 0 0 10px; font-size: 15px; font-weight: 700; color: #374151; }
+    #mapWrap { position: relative; }
+    #map { height: 58vh; min-height: 280px; max-height: 460px; width: 100%; border-radius: 12px; background: #e5e7eb; }
+    .follow { position: absolute; right: 10px; bottom: 10px; z-index: 1000; padding: 8px 12px; border: 0; border-radius: 999px; background: #4b5563; color: #fff; font-size: 13px; font-weight: 700; cursor: pointer; box-shadow: 0 2px 8px rgba(0,0,0,0.35); }
+    .follow.on { background: #16a34a; }
+    .status { font-size: 17px; font-weight: 700; }
+    .status .sub { display: block; font-size: 13px; font-weight: 500; color: #6b7280; margin-top: 4px; }
+    .timeline { list-style: none; margin: 0; padding: 0; }
+    .timeline li { position: relative; margin-left: 6px; padding: 0 0 16px 22px; border-left: 2px solid #e5e7eb; }
+    .timeline li:last-child { padding-bottom: 0; border-left-color: transparent; }
+    .timeline li::before { content: ''; position: absolute; left: -7px; top: 2px; width: 12px; height: 12px; border-radius: 50%; background: #9ca3af; box-shadow: 0 0 0 3px #fff; }
+    .timeline li.done::before { background: #16a34a; }
+    .timeline .t { font-size: 14px; font-weight: 600; }
+    .timeline .s { font-size: 12px; color: #6b7280; margin-top: 2px; }
+    .small { font-size: 12px; color: #6b7280; word-break: break-all; }
+    .small a { color: #2563eb; }
+    .map-off { display: none; }
+    .audio { width: 100%; }
+    .ackbar { position: fixed; left: 0; right: 0; bottom: 0; padding: 12px 16px calc(12px + env(safe-area-inset-bottom, 0px)); background: rgba(238,240,243,0.96); backdrop-filter: blur(6px); }
+    .ackbar .inner { max-width: 480px; margin: 0 auto; }
+    button.ack { display: block; width: 100%; padding: 18px 12px; border: 0; border-radius: 14px; background: #dc2626; color: #fff; font-size: 18px; font-weight: 800; cursor: pointer; box-shadow: 0 6px 18px rgba(220,38,38,0.30); }
+    button.ack:disabled { background: #9ca3af; box-shadow: none; cursor: default; }
+    .ack-done { margin-top: 14px; padding: 14px; border-radius: 12px; background: #ecfdf5; border: 1px solid #16a34a; color: #065f46; font-weight: 700; text-align: center; font-size: 14px; }
     .ack-done.hidden { display: none; }
-    #mapWrap { position: relative; margin: 4px 0 18px; }
-    #map { height: 300px; width: 100%; border-radius: 14px; background: #1b0f0f; }
-    .follow { position: absolute; right: 10px; bottom: 10px; z-index: 1000; padding: 8px 12px; border: 0; border-radius: 999px; background: #7c4dff; color: #fff; font-size: 13px; font-weight: 700; cursor: pointer; box-shadow: 0 2px 8px rgba(0,0,0,0.45); }
-    .follow.off { background: #4b5563; }
-    .footer { margin-top: 14px; font-size: 12px; color: #a89999; text-align: center; }
   </style>
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
 </head>
 <body>
-  <div class="card">
-    <h1>Whisper Shield Live Tracking</h1>
-    <p class="muted">Incident: ${safeId}</p>
-    <div id="mapWrap">
-      <div id="map"></div>
-      <button id="followBtn" class="follow">Follow / Follow karo</button>
+  <div class="wrap">
+    <div class="banner">
+      <h1 id="bannerTitle">&#128680; Someone khatre me hai / Someone is in danger</h1>
+      <div class="time" id="bannerTime">SOS samay load ho raha hai... / Loading SOS time...</div>
     </div>
-    <div class="row">
-      <span class="label">Status</span>
-      <span class="value"><span id="status" class="badge unknown">Loading...</span></span>
+
+    <div class="card" id="mapCard">
+      <div id="mapWrap">
+        <div id="map"></div>
+        <button id="followBtn" class="follow on">Follow / Follow karo</button>
+      </div>
     </div>
-    <div class="row">
-      <span class="label">Last Updated</span>
-      <span class="value" id="updated">-</span>
+
+    <div class="card">
+      <h2>Status / Sthiti</h2>
+      <div class="status">
+        <span id="statusLine">&#9203; Madad ka intezaar hai / Waiting for help</span>
+        <span class="sub" id="statusSub"></span>
+      </div>
     </div>
-    <div class="row">
-      <span class="label">Latitude</span>
-      <span class="value" id="lat">-</span>
+
+    <div class="card">
+      <h2>Timeline</h2>
+      <ul class="timeline">
+        <li class="done">
+          <div class="t">&#128680; SOS bheja gaya / SOS triggered</div>
+          <div class="s" id="tlSosTime">-</div>
+        </li>
+        <li>
+          <div class="t">&#128205; Live location</div>
+          <div class="s" id="tlLoc">GPS ka intezaar... / Waiting for GPS...</div>
+        </li>
+        <li id="tlAckLi" style="display: none">
+          <div class="t">&#9989; Madad confirm hui / Help confirmed</div>
+          <div class="s" id="tlAckTime">-</div>
+        </li>
+      </ul>
     </div>
-    <div class="row">
-      <span class="label">Longitude</span>
-      <span class="value" id="lng">-</span>
+
+    <div class="card" id="audioCard" style="display: none">
+      <h2>&#127908; Recording suno / Listen to recording</h2>
+      <audio id="audioPlayer" class="audio" controls preload="none"></audio>
     </div>
-    <div class="row">
-      <span class="label">Updates Recorded</span>
-      <span class="value" id="count">-</span>
+
+    <div class="card">
+      <div class="small" id="coords">Lat/Lng: -</div>
+      <div class="small"><a id="mapsLink" href="#" target="_blank" rel="noopener noreferrer">Open in Google Maps</a></div>
+      <div class="small" id="note">Auto-refresh every 10 seconds.</div>
     </div>
-    <a id="mapsLink" class="btn disabled" href="#" target="_blank" rel="noopener noreferrer">Open in Google Maps</a>
-    <button id="ackBtn" class="ack">&#10003; Main aa raha hoon / I am coming</button>
-    <div id="ackDone" class="ack-done hidden">
-      Dhanyavaad. Ab reminder band ho gaya. / Thank you. Reminders stopped.
+  </div>
+
+  <div class="ackbar">
+    <div class="inner">
+      <button id="ackBtn" class="ack">&#10003; Main aa raha hoon / I am coming</button>
+      <div id="ackDone" class="ack-done hidden">
+        Dhanyavaad. Ab reminder band ho gaya. / Thank you. Reminders stopped.
+      </div>
     </div>
-    <div class="footer" id="note">Auto-refreshes every 10 seconds.</div>
   </div>
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
   <script src="/socket.io/socket.io.js"></script>
@@ -455,6 +494,73 @@ app.get('/track/:incidentId', (req, res) => {
 
     const ackBtn = document.getElementById('ackBtn');
     const ackDone = document.getElementById('ackDone');
+
+    // ---------- Small display helpers (only real incident data) ----------
+    function fmtTime(value) {
+      if (!value) return '';
+      const d = new Date(value);
+      return isNaN(d.getTime()) ? '' : d.toLocaleString();
+    }
+
+    // Banner: real name when the incident has one, otherwise a generic phrase.
+    // SOS time from the incident timestamp.
+    function applyBanner(data) {
+      const title = document.getElementById('bannerTitle');
+      const name = data && typeof data.name === 'string' ? data.name.trim() : '';
+      title.textContent = name
+        ? '\uD83D\uDEA8 ' + name + ' khatre me hai / ' + name + ' is in danger'
+        : '\uD83D\uDEA8 Someone khatre me hai / Someone is in danger';
+      const el = document.getElementById('bannerTime');
+      const t = fmtTime(data && data.timestamp);
+      el.textContent = t
+        ? 'SOS: ' + t
+        : 'SOS samay uplabdh nahi / SOS time unavailable';
+    }
+
+    // Status card: waiting for help vs someone is coming.
+    function applyStatusCard(data) {
+      if (!data) return;
+      const line = document.getElementById('statusLine');
+      const sub = document.getElementById('statusSub');
+      if (data.acknowledged) {
+        line.textContent = '\u2705 Koi aa raha hai / Someone is coming';
+        const t = fmtTime(data.acknowledgedAt);
+        sub.textContent = t ? 'Madad confirm: ' + t : '';
+      } else {
+        line.textContent = '\u23F3 Madad ka intezaar hai / Waiting for help';
+        sub.textContent = '';
+      }
+    }
+
+    // Timeline: SOS time, and the acknowledgement event (only when it happened).
+    function applyTimeline(data) {
+      if (!data) return;
+      const sos = fmtTime(data.timestamp);
+      if (sos) document.getElementById('tlSosTime').textContent = sos;
+      if (data.acknowledged) {
+        document.getElementById('tlAckTime').textContent =
+          fmtTime(data.acknowledgedAt) || '-';
+        document.getElementById('tlAckLi').style.display = '';
+      }
+    }
+
+    // Audio card: shown ONLY when this incident already has a recording.
+    function applyAudio(data) {
+      const card = document.getElementById('audioCard');
+      const player = document.getElementById('audioPlayer');
+      let url = '';
+      if (data && data.audioUrl) {
+        url = data.audioUrl;
+      } else if (data && data.audioFilename) {
+        url = '/uploads/' + data.audioFilename;
+      }
+      if (url) {
+        if (player.getAttribute('src') !== url) player.setAttribute('src', url);
+        card.style.display = '';
+      } else {
+        card.style.display = 'none';
+      }
+    }
 
     // Shows the "thank you" state and hides/disables the button. Safe to call
     // repeatedly (e.g. from the 10s refresh or a socket event).
@@ -485,6 +591,8 @@ app.get('/track/:incidentId', (req, res) => {
         const data = await res.json().catch(() => ({}));
         if (res.ok) {
           applyAck(data);
+          applyStatusCard({ acknowledged: true, acknowledgedAt: data.acknowledgedAt });
+          applyTimeline({ acknowledged: true, acknowledgedAt: data.acknowledgedAt });
         } else {
           ackBtn.disabled = false;
           note.textContent =
@@ -496,30 +604,23 @@ app.get('/track/:incidentId', (req, res) => {
       }
     });
 
-    function setBadge(text, cls) {
-      const el = document.getElementById('status');
-      el.textContent = text;
-      el.className = 'badge ' + cls;
-    }
-
-    function applyLocation(loc, lastUpdatedAt, historyLength) {
-      if (lastUpdatedAt) {
-        document.getElementById('updated').textContent = new Date(lastUpdatedAt).toLocaleString();
-      }
+    function applyLocation(loc, lastUpdatedAt) {
+      const coords = document.getElementById('coords');
       const link = document.getElementById('mapsLink');
       if (loc && typeof loc.lat === 'number' && typeof loc.lng === 'number') {
-        document.getElementById('lat').textContent = loc.lat.toFixed(6);
-        document.getElementById('lng').textContent = loc.lng.toFixed(6);
-        link.href = 'https://www.google.com/maps/search/?api=1&query=' + loc.lat + ',' + loc.lng;
-        link.classList.remove('disabled');
+        coords.textContent =
+          'Lat ' + loc.lat.toFixed(6) + ' , Lng ' + loc.lng.toFixed(6);
+        link.href =
+          'https://www.google.com/maps/search/?api=1&query=' + loc.lat + ',' + loc.lng;
+        link.style.display = '';
       } else {
-        document.getElementById('lat').textContent = 'Unavailable';
-        document.getElementById('lng').textContent = 'Unavailable';
+        coords.textContent = 'Location abhi nahi / Location not yet';
         link.href = '#';
-        link.classList.add('disabled');
+        link.style.display = 'none';
       }
-      if (typeof historyLength === 'number') {
-        document.getElementById('count').textContent = historyLength;
+      const upd = fmtTime(lastUpdatedAt);
+      if (upd) {
+        document.getElementById('tlLoc').textContent = 'Last update: ' + upd;
       }
     }
 
@@ -547,11 +648,17 @@ app.get('/track/:incidentId', (req, res) => {
       b.textContent = follow
         ? 'Following / Follow ho raha hai'
         : 'Follow / Follow karo';
-      b.className = follow ? 'follow' : 'follow off';
+      b.className = follow ? 'follow on' : 'follow';
     }
 
     function initMap() {
-      if (typeof L === 'undefined') return;  // CDN blocked -> page still works
+      if (typeof L === 'undefined') {
+        // CDN blocked -> hide just the map card; banner, status, timeline and
+        // the acknowledgement button still work.
+        const card = document.getElementById('mapCard');
+        if (card) card.style.display = 'none';
+        return;
+      }
       map = L.map('map', { zoomControl: true });
       L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
         maxZoom: 19,
@@ -697,22 +804,20 @@ app.get('/track/:incidentId', (req, res) => {
       try {
         const res = await fetch(apiUrl, { cache: 'no-store' });
         if (res.status === 404) {
-          setBadge('Not Found', 'unknown');
-          note.textContent = 'Incident not found yet. Retrying every 10 seconds.';
+          note.textContent =
+            'Incident abhi nahi mila. Har 10 second retry. / Incident not found yet. Retrying every 10s.';
           return;
         }
         if (!res.ok) {
-          note.textContent = 'Error loading incident (HTTP ' + res.status + '). Retrying...';
+          note.textContent = 'Error (HTTP ' + res.status + '). Retrying...';
           return;
         }
         const data = await res.json();
-        const status = data.status === 'ended' ? 'ended' : 'active';
-        setBadge(status, status);
-        applyLocation(
-          data.lastLocation || data.location,
-          data.lastUpdatedAt,
-          Array.isArray(data.locationHistory) ? data.locationHistory.length : 0
-        );
+        applyBanner(data);
+        applyStatusCard(data);
+        applyTimeline(data);
+        applyAudio(data);
+        applyLocation(data.lastLocation || data.location, data.lastUpdatedAt);
         // Map: seed from history (no animation) the first time, then keep the
         // marker animated as new positions arrive.
         seedFromHistory(data.locationHistory);
@@ -721,7 +826,8 @@ app.get('/track/:incidentId', (req, res) => {
         if (data.acknowledged) {
           applyAck({ acknowledgedAt: data.acknowledgedAt });
         }
-        note.textContent = 'Last checked: ' + new Date().toLocaleTimeString() + ' (auto-refreshes every 10s)';
+        note.textContent =
+          'Last checked: ' + new Date().toLocaleTimeString() + ' (auto-refresh every 10s)';
       } catch (err) {
         note.textContent = 'Network error. Retrying in 10 seconds...';
       }
@@ -735,15 +841,16 @@ app.get('/track/:incidentId', (req, res) => {
       const socket = io();
       socket.on('sos-location-update', (data) => {
         if (!data || data.incidentId !== incidentId || !data.location) return;
-        setBadge('active', 'active');
         applyLocation(data.location, data.timestamp);
         handleLocation(data.location);
         document.getElementById('note').textContent =
-          'Live update received ' + new Date().toLocaleTimeString();
+          'Live update ' + new Date().toLocaleTimeString();
       });
       socket.on('sos-acknowledged', (data) => {
         if (!data || data.incidentId !== incidentId) return;
         applyAck(data);
+        applyStatusCard({ acknowledged: true, acknowledgedAt: data.acknowledgedAt });
+        applyTimeline({ acknowledged: true, acknowledgedAt: data.acknowledgedAt });
       });
     } catch (err) {
       // Socket.IO unavailable — the 10s polling above still keeps it fresh.
