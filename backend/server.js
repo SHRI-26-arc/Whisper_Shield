@@ -24,6 +24,82 @@ fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 app.use(express.json({ limit: '100kb' }));
 
 // ------------------------------------------------------------
+// IN-MEMORY INCIDENT STORE (NO DATABASE IN THIS STEP)
+// ------------------------------------------------------------
+
+const incidents = new Map();
+
+function normalizeLocation(location, fallbackTimestamp) {
+  if (
+    !location ||
+    typeof location !== 'object' ||
+    typeof location.lat !== 'number' ||
+    typeof location.lng !== 'number'
+  ) {
+    return null;
+  }
+
+  return {
+    lat: location.lat,
+    lng: location.lng,
+    accuracy: typeof location.accuracy === 'number' ? location.accuracy : null,
+    timestamp: fallbackTimestamp,
+  };
+}
+
+function recordLocationUpdate({ incidentId, alertId, location, timestamp }) {
+  const id =
+    typeof incidentId === 'string' && incidentId.trim().length > 0
+      ? incidentId.trim()
+      : null;
+
+  const ts =
+    typeof timestamp === 'string' && timestamp.trim().length > 0
+      ? timestamp
+      : new Date().toISOString();
+
+  const point = normalizeLocation(location, ts);
+  if (!id || !point) {
+    return null;
+  }
+
+  const existing = incidents.get(id);
+  if (existing) {
+    if (existing.alertId == null && alertId != null) {
+      existing.alertId = alertId;
+    }
+    existing.lastLocation = point;
+    existing.lastUpdatedAt = ts;
+    existing.locationHistory.push(point);
+    return existing;
+  }
+
+  const minimalIncident = {
+    incidentId: id,
+    alertId: alertId ?? null,
+    triggerType: null,
+    location: point,
+    timestamp: ts,
+    status: 'active',
+    locationHistory: [point],
+    lastLocation: point,
+    lastUpdatedAt: ts,
+  };
+
+  incidents.set(id, minimalIncident);
+  return minimalIncident;
+}
+
+function escapeHtml(value) {
+  return String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+// ------------------------------------------------------------
 // AUDIO VALIDATION
 // ------------------------------------------------------------
 
@@ -130,12 +206,31 @@ app.post('/api/trigger', (req, res) => {
     typeof body.incidentId === 'string' && body.incidentId.trim().length > 0
       ? body.incidentId.trim()
       : null;
+  const triggerTimestamp =
+    typeof body.timestamp === 'string' && body.timestamp.trim().length > 0
+      ? body.timestamp
+      : new Date().toISOString();
 
   const alert = {
     ...body,
     alertId,
     ...(incidentId ? { incidentId } : {}),
   };
+
+  if (incidentId) {
+    const initialPoint = normalizeLocation(alert.location, triggerTimestamp);
+    incidents.set(incidentId, {
+      incidentId,
+      alertId,
+      triggerType: alert.triggerType ?? null,
+      location: initialPoint ?? (alert.location ?? null),
+      timestamp: triggerTimestamp,
+      status: 'active',
+      locationHistory: initialPoint ? [initialPoint] : [],
+      lastLocation: initialPoint ?? (alert.location ?? null),
+      lastUpdatedAt: triggerTimestamp,
+    });
+  }
 
   console.log('SOS TRIGGER RECEIVED', {
     alertId,
@@ -153,6 +248,139 @@ app.post('/api/trigger', (req, res) => {
     alertId,
     incidentId,
   });
+});
+
+// ------------------------------------------------------------
+// GET INCIDENT JSON & LIVE TRACKING HTML PAGE
+// ------------------------------------------------------------
+
+app.get('/api/incident/:incidentId', (req, res) => {
+  const incidentId = req.params.incidentId;
+  const incident = incidents.get(incidentId);
+
+  if (!incident) {
+    return res.status(404).json({
+      status: 'ERROR',
+      message: 'Incident not found.',
+    });
+  }
+
+  return res.status(200).json(incident);
+});
+
+app.get('/track/:incidentId', (req, res) => {
+  const incidentId = req.params.incidentId;
+  const safeId = escapeHtml(incidentId);
+  const encodedId = JSON.stringify(encodeURIComponent(incidentId));
+
+  const html = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Whisper Shield Live Tracking - ${safeId}</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; margin: 0; padding: 24px; background: #160909; color: #f5f5f5; }
+    .card { max-width: 480px; margin: 0 auto; background: #261414; border: 1px solid #4a2828; border-radius: 16px; padding: 20px; }
+    h1 { font-size: 20px; margin: 0 0 6px; }
+    .muted { color: #c7b8b8; font-size: 13px; margin: 0 0 18px; }
+    .row { display: flex; justify-content: space-between; padding: 10px 0; border-bottom: 1px solid #3a1f1f; gap: 12px; }
+    .label { color: #c7b8b8; font-size: 14px; }
+    .value { font-weight: 600; font-size: 14px; text-align: right; word-break: break-all; }
+    .badge { display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; text-transform: uppercase; }
+    .active { background: #dc2626; color: #fff; }
+    .ended { background: #374151; color: #e5e7eb; }
+    .unknown { background: #92400e; color: #fef3c7; }
+    a.btn { display: block; margin-top: 20px; text-align: center; padding: 12px; border-radius: 10px; background: #7c4dff; color: #fff; text-decoration: none; font-weight: 600; }
+    a.btn.disabled { background: #4b5563; pointer-events: none; }
+    .footer { margin-top: 14px; font-size: 12px; color: #a89999; text-align: center; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Whisper Shield Live Tracking</h1>
+    <p class="muted">Incident: ${safeId}</p>
+    <div class="row">
+      <span class="label">Status</span>
+      <span class="value"><span id="status" class="badge unknown">Loading...</span></span>
+    </div>
+    <div class="row">
+      <span class="label">Last Updated</span>
+      <span class="value" id="updated">-</span>
+    </div>
+    <div class="row">
+      <span class="label">Latitude</span>
+      <span class="value" id="lat">-</span>
+    </div>
+    <div class="row">
+      <span class="label">Longitude</span>
+      <span class="value" id="lng">-</span>
+    </div>
+    <div class="row">
+      <span class="label">Updates Recorded</span>
+      <span class="value" id="count">-</span>
+    </div>
+    <a id="mapsLink" class="btn disabled" href="#" target="_blank" rel="noopener noreferrer">Open in Google Maps</a>
+    <div class="footer" id="note">Auto-refreshes every 10 seconds.</div>
+  </div>
+  <script>
+    const apiUrl = '/api/incident/' + ${encodedId};
+
+    function setBadge(text, cls) {
+      const el = document.getElementById('status');
+      el.textContent = text;
+      el.className = 'badge ' + cls;
+    }
+
+    async function refresh() {
+      const note = document.getElementById('note');
+      try {
+        const res = await fetch(apiUrl, { cache: 'no-store' });
+        if (res.status === 404) {
+          setBadge('Not Found', 'unknown');
+          note.textContent = 'Incident not found yet. Retrying every 10 seconds.';
+          return;
+        }
+        if (!res.ok) {
+          note.textContent = 'Error loading incident (HTTP ' + res.status + '). Retrying...';
+          return;
+        }
+        const data = await res.json();
+        const status = data.status === 'ended' ? 'ended' : 'active';
+        setBadge(status, status);
+        document.getElementById('updated').textContent = data.lastUpdatedAt
+          ? new Date(data.lastUpdatedAt).toLocaleString()
+          : '-';
+        const loc = data.lastLocation || data.location;
+        const link = document.getElementById('mapsLink');
+        if (loc && typeof loc.lat === 'number' && typeof loc.lng === 'number') {
+          document.getElementById('lat').textContent = loc.lat.toFixed(6);
+          document.getElementById('lng').textContent = loc.lng.toFixed(6);
+          link.href = 'https://www.google.com/maps/search/?api=1&query=' + loc.lat + ',' + loc.lng;
+          link.classList.remove('disabled');
+        } else {
+          document.getElementById('lat').textContent = 'Unavailable';
+          document.getElementById('lng').textContent = 'Unavailable';
+          link.href = '#';
+          link.classList.add('disabled');
+        }
+        document.getElementById('count').textContent = Array.isArray(data.locationHistory)
+          ? data.locationHistory.length
+          : 0;
+        note.textContent = 'Last checked: ' + new Date().toLocaleTimeString() + ' (auto-refreshes every 10s)';
+      } catch (err) {
+        note.textContent = 'Network error. Retrying in 10 seconds...';
+      }
+    }
+
+    refresh();
+    setInterval(refresh, 10000);
+  </script>
+</body>
+</html>`;
+
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  return res.status(200).send(html);
 });
 
 // ------------------------------------------------------------
@@ -204,6 +432,8 @@ app.post('/api/location-update', (req, res) => {
   };
 
   console.log('SOS LOCATION UPDATE RECEIVED', update);
+
+  recordLocationUpdate(update);
 
   io.emit('sos-location-update', update);
 
@@ -338,6 +568,13 @@ io.on('connection', (socket) => {
       return;
     }
 
+    recordLocationUpdate({
+      incidentId: data.incidentId,
+      alertId: data.alertId,
+      location: data.location,
+      timestamp: data.timestamp,
+    });
+
     console.log('SOCKET LOCATION UPDATE:', {
       incidentId: data.incidentId ?? null,
       alertId: data.alertId ?? null,
@@ -349,6 +586,20 @@ io.on('connection', (socket) => {
   });
 
   socket.on('sos-ended', (data) => {
+    const incidentId =
+      typeof data?.incidentId === 'string' && data.incidentId.trim().length > 0
+        ? data.incidentId.trim()
+        : null;
+
+    if (incidentId && incidents.has(incidentId)) {
+      const incident = incidents.get(incidentId);
+      incident.status = 'ended';
+      incident.lastUpdatedAt =
+        typeof data?.timestamp === 'string' && data.timestamp.trim().length > 0
+          ? data.timestamp
+          : new Date().toISOString();
+    }
+
     console.log('SOCKET SOS ENDED:', {
       incidentId: data?.incidentId ?? null,
       alertId: data?.alertId ?? null,
