@@ -401,8 +401,9 @@ app.get('/track/:incidentId', (req, res) => {
     .card h2 { margin: 0 0 10px; font-size: 15px; font-weight: 700; color: #374151; }
     #mapWrap { position: relative; }
     #map { height: 58vh; min-height: 280px; max-height: 460px; width: 100%; border-radius: 12px; background: #e5e7eb; }
-    .follow { position: absolute; right: 10px; bottom: 10px; z-index: 1000; padding: 8px 12px; border: 0; border-radius: 999px; background: #4b5563; color: #fff; font-size: 13px; font-weight: 700; cursor: pointer; box-shadow: 0 2px 8px rgba(0,0,0,0.35); }
-    .follow.on { background: #16a34a; }
+    .follow { position: absolute; right: 10px; bottom: 10px; z-index: 1000; padding: 8px 12px; border: 2px solid #dc2626; border-radius: 999px; background: #fff; color: #dc2626; font-size: 13px; font-weight: 700; cursor: pointer; box-shadow: 0 2px 8px rgba(0,0,0,0.25); }
+    .follow.on { background: #16a34a; color: #fff; border-color: #16a34a; }
+    .mapsbtn { display: block; width: 100%; margin-top: 14px; padding: 16px 12px; border-radius: 14px; background: #2563eb; color: #fff; font-size: 17px; font-weight: 800; text-align: center; text-decoration: none; box-shadow: 0 6px 18px rgba(37,99,235,0.30); }
     .status { font-size: 17px; font-weight: 700; }
     .status .sub { display: block; font-size: 13px; font-weight: 500; color: #6b7280; margin-top: 4px; }
     .timeline { list-style: none; margin: 0; padding: 0; }
@@ -435,9 +436,11 @@ app.get('/track/:incidentId', (req, res) => {
     <div class="card" id="mapCard">
       <div id="mapWrap">
         <div id="map"></div>
-        <button id="followBtn" class="follow on">Follow / Follow karo</button>
+        <button id="followBtn" class="follow on">&#9989; Follow ho raha hai / Following</button>
       </div>
     </div>
+
+    <a id="mapsLink" class="mapsbtn" href="#" target="_blank" rel="noopener noreferrer">&#129517; Google Maps me kholo / Open in Google Maps</a>
 
     <div class="card">
       <h2>Status / Sthiti</h2>
@@ -472,7 +475,6 @@ app.get('/track/:incidentId', (req, res) => {
 
     <div class="card">
       <div class="small" id="coords">Lat/Lng: -</div>
-      <div class="small"><a id="mapsLink" href="#" target="_blank" rel="noopener noreferrer">Open in Google Maps</a></div>
       <div class="small" id="note">Auto-refresh every 10 seconds.</div>
     </div>
   </div>
@@ -646,8 +648,8 @@ app.get('/track/:incidentId', (req, res) => {
       const b = document.getElementById('followBtn');
       if (!b) return;
       b.textContent = follow
-        ? 'Following / Follow ho raha hai'
-        : 'Follow / Follow karo';
+        ? '\u2705 Follow ho raha hai / Following'
+        : '\uD83D\uDCCD Follow karo / Follow';
       b.className = follow ? 'follow on' : 'follow';
     }
 
