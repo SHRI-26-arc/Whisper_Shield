@@ -1,0 +1,12 @@
+# Render Blueprint for Whisper Shield Node.js backend
+services:
+  - type: web
+    name: whisper-shield-backend
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
